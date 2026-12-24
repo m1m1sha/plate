@@ -1,0 +1,34 @@
+# Local-only data and experiments
+/data/
+/images/
+/assets/
+/.dsh/
+/.agents/
+/.vscode/
+/.workbuddy/
+/PLAN.md
+/AGENTS.md
+/docs/
+/scripts/eval/
+/scripts/synth/
+/scripts/data/*.py
+__pycache__/
+*.pyc
+*.plate
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
+
+# Generated files
+/target/
+node_modules/
+/web/.generated/
+/web/dist/
+/web/index.html
+/web/offline.html
+/web/style.css
+/web/lib/plate.bundle.js
+/test-results/
+/playwright-report/

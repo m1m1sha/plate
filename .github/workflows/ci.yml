@@ -1,0 +1,110 @@
+name: CI
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      artifact_id:
+        description: Immutable, tested release artifact
+        value: ${{ jobs.build.outputs.artifact_id }}
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    if: github.event_name == 'pull_request' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
+        with:
+          fail-on-severity: high
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      CARGO_TERM_COLOR: always
+    outputs:
+      artifact_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Prepare locked toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+          npm --prefix web ci
+      - name: Check Rust and run tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+      - name: Lint, typecheck and test TypeScript
+        run: |
+          npm --prefix web run lint
+          npm --prefix web run typecheck
+          npm --prefix web test
+      - name: Build Rust/WASM and both web distributions
+        run: |
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+          npm --prefix web run build
+      - name: Exercise production bundles in Chromium
+        run: |
+          npm --prefix web exec -- playwright install --with-deps chromium
+          npm --prefix web run e2e
+      - name: Verify release payload
+        run: |
+          test -s web/dist/site/index.html
+          cd web/dist/release
+          sha256sum --strict --check SHA256SUMS.txt
+          for file in plate-*-offline.zip plate-*-web.zip; do unzip -tq "$file"; done
+      - name: Archive tested distributions
+        id: archive
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: plate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            web/dist/release/
+            web/dist/site/
+          if-no-files-found: error
+          retention-days: 7
+
+  edge:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: web/dist
+      - name: Test the same release candidate with Microsoft Edge
+        shell: pwsh
+        run: |
+          $zip = Get-Item web/dist/release/plate-*-offline.zip
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath web/dist
+          $env:EDGE_PATH = Join-Path ${env:ProgramFiles(x86)} "Microsoft/Edge/Application/msedge.exe"
+          if (!(Test-Path -LiteralPath $env:EDGE_PATH)) { throw "Missing Microsoft Edge" }
+          npm --prefix web ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm --prefix web run e2e

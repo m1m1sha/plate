@@ -1,0 +1,68 @@
+/* Canvas geometry stays in CSS pixels. DPR scaling and pan/zoom belong to app.js. */
+.wb-col, .workbench-card { min-width:0; }
+.workbench-card > [data-slot=card-header] { grid-template-columns:minmax(0,1fr); }
+.wb-heading,.wb-head-actions,#projectTools,.wb-statusbar,.wb-batch,.wb-options .tool-group { display:flex; flex-wrap:wrap; gap:8px; align-items:center; min-width:0; }
+.wb-head-actions [data-slot=button-group] { margin-inline-start:auto; }
+#projectTools { min-width:0; }
+#fusionPanel { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+#fusionPanel canvas, #fusionPanel img { max-width:100%; }
+#wbCalibration { border:1px solid var(--border); border-radius:var(--radius); padding-inline:12px; }
+#wbCalibration summary { display:flex; align-items:center; gap:8px; min-height:40px; font-weight:550; }
+#wbCalibration summary svg { width:16px; height:16px; flex:none; color:var(--muted); }
+#wbCalibration[open] summary svg:last-child { transform:rotate(180deg); }
+.wb-calibration-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:18px; padding-block:6px 14px; }
+.wb-calibration-grid [data-slot=native-select-wrapper] { width:100%; min-width:0; }
+.wb-calibration-grid [data-slot=field-group] { min-width:0; }
+.precision-presets { width:100%; }
+.precision-presets button { flex:1 1 auto; min-width:0; padding-inline:5px; }
+.precision-bar:has([aria-invalid=true]) #toleranceHint { color:var(--destructive); }
+.wb-layout { display:grid; grid-template-columns:136px minmax(0,1fr); align-items:start; gap:10px; }
+.wb-tools { display:flex; gap:5px; flex-direction:column; padding:5px; background:var(--surface-soft); border:1px solid var(--border); border-radius:var(--radius); }
+.wb-tools .tool { min-width:0; min-height:40px; justify-content:flex-start; padding-inline:7px; }
+.wb-tools .tool-key { margin-left:auto; }
+.line-actions .tool[aria-pressed=true],.wb-tools .tool[aria-pressed=true] { background:var(--primary); color:var(--primary-foreground); }
+.wb-tools .tool[aria-pressed=true] .tool-key { background:color-mix(in srgb,currentColor 15%,transparent); color:inherit; }
+#wbDeleteBtn[aria-pressed=false],#wbClearAnnBtn { color:var(--destructive); }
+.wb-stage { position:relative; min-width:0; height:clamp(410px,63svh,1000px); overflow:hidden; border-radius:var(--radius); background:var(--secondary); box-shadow:inset 0 0 0 1px var(--line); }
+.wb-stage canvas { position:absolute; inset:0; width:100%; height:100%; display:block; }
+#wbGlCanvas { cursor:grab; touch-action:none; }
+#wbOverlayCanvas,.wb-stage-hint { pointer-events:none; }
+.wb-stage-hint { position:absolute; top:10px; left:10px; max-width:min(84%,540px); padding:5px 9px; color:var(--ink); background:color-mix(in srgb,var(--card) 90%,transparent); border-radius:var(--radius-sm); font-size:12px; line-height:1.55; overflow-wrap:anywhere; }
+.wb-stage-hint:empty { display:none; }
+.wb-statusbar,.tool-counts,#wbSaveState { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.wb-shortcuts,.tool-counts { margin-inline-start:auto; }
+#wbSaveState:empty { display:none; }
+#wbSaveState:is([data-status=saved],[data-status=restored]) { color:var(--ok-ink); }
+#wbSaveState:is([data-status=dirty],[data-status=session]) { color:var(--warn-ink); }
+#wbSaveState[data-status=error] { color:var(--err-ink); }
+.wb-options .tool-group { width:100%; gap:6px; }
+.wb-options .tool-label { flex:0 0 55px; color:var(--muted); font-size:12px; font-weight:600; }
+.wb-options [aria-pressed=true]:not(.layer-btn),.precision-presets [aria-pressed=true] { color:var(--accent); background:var(--accent-soft); border-color:var(--ring); }
+.wb-options .chk { display:flex; align-items:center; gap:6px; cursor:pointer; padding-inline:4px; }
+.wb-options input[type=checkbox] { height:16px; width:16px; }
+.layer-dot { display:inline-block; flex:none; width:9px; height:9px; border-radius:3px; }
+.layer-dot:is(.outer,.auto-outer) { background:var(--destructive); }
+.layer-dot:is(.inner,.auto-inner) { background:var(--ring); }
+.layer-btn.is-off { color:var(--muted); }
+.layer-btn.is-off .layer-dot { opacity:.25; }
+.wb-batch { margin-inline:16px; }
+.wb-batch .progress { flex:1 1 120px; height:5px; border-radius:5px; background:var(--secondary); overflow:hidden; }
+#wbBatchProgress { display:block; height:100%; width:0; background:var(--accent); }
+@container (max-width:880px) {
+  .wb-layout { grid-template-columns:minmax(0,1fr); }
+  .wb-tools { display:grid; grid-template-columns:repeat(8,minmax(0,1fr)); }
+  .wb-tools .tool { flex-direction:column; height:auto; padding:6px 2px; gap:4px; font-size:12px; }
+  .wb-tools .tool-key,.wb-shortcuts { display:none; }
+  .wb-head-actions [data-slot=button-group] { margin-inline-start:0; }
+}
+@container (max-width:620px) {
+  .wb-calibration-grid { grid-template-columns:minmax(0,1fr); }
+  .wb-tools { grid-template-columns:repeat(4,minmax(0,1fr)); }
+  .wb-options .tool-label { flex-basis:100%; }
+  .wb-stage { height:clamp(340px,52svh,560px); }
+  #projectTools { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #projectTools button { min-width:0; height:auto; min-height:36px; white-space:normal; padding-inline:6px; }
+  #wbHint,.wb-stage-hint { font-size:11px; }
+  .workbench-card > :is([data-slot=card-header],[data-slot=card-content],[data-slot=card-footer]) { padding-inline:10px; }
+}
+@media(pointer:coarse) { .workbench-card :is(button,summary,select) { min-height:44px; } }

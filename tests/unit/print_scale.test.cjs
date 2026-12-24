@@ -1,0 +1,14 @@
+const assert=require("node:assert/strict");
+require("../../web/lib/print-scale.ts");
+const api=PlatePrintScale, single=fmt=>({paper:{format:fmt},multitarget:{sheets:[{}]}});
+assert.equal(api.calibrate(single("A4"),"a4").factor,1);
+assert.equal(api.calibrate(single("A3"),"native").factor,1);
+assert(Math.abs(api.calibrate(single("A3"),"measured:157.6").factor-.8)<1e-12);
+assert.throws(()=>api.calibrate(single("A4"),"measured:0"));
+const a=[100,200],wb={auto:{outer:[[a,[200,300]],[[200,300],a]],inner:[],sizeMm:[100,200]},segments:{outer:[],inner:[{points:[a]}]},active:[],crop:[0,0,200,300],history:[],future:[]};
+wb.history.push(structuredClone(wb));api.rescale(wb,.8);
+assert.deepEqual(a,[80,160]);assert.deepEqual(wb.crop,[0,0,160,240]);assert.deepEqual(wb.history[0].auto.sizeMm,[80,160]);
+const H=[[2,3,12],[1,4,5],[.01,.02,1]],T=api.transform(H,.8);
+const apply=(mat,x,y)=>mat.map(([a,b,c])=>a*x+b*y+c);
+assert(apply(H,100,200).every((n,i)=>Math.abs(n-apply(T,80,160)[i])<1e-12));
+console.log("scale transforms and undo coordinates OK");

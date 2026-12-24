@@ -1,0 +1,16 @@
+changelog:
+  categories:
+    - title: 不兼容变更
+      labels: [breaking-change]
+    - title: 新增功能
+      labels: [enhancement, feature]
+    - title: 修复
+      labels: [bug, fix]
+    - title: 性能及重构
+      labels: [performance, refactor]
+    - title: 构建与依赖
+      labels: [dependencies, ci]
+    - title: 文档
+      labels: [documentation]
+    - title: 其他修改
+      labels: ['*']
