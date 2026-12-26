@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { resolve } from "node:path"
 import { ui, web, hash, renderPage } from "./render-page.ts"
 
-import { buildWasm } from "./wasm-build.ts"
+import { trial, buildWasm } from "./wasm-build.ts"
 
 execFileSync(process.execPath, [resolve(ui, "node_modules/typescript/bin/tsc"), "--noEmit"], {
   cwd: ui,
@@ -28,7 +28,7 @@ if (
 const cssText = typeof css.source === "string" ? css.source : new TextDecoder().decode(css.source)
 if (/<\/script/i.test(js.code + glue) || /<\/style/i.test(cssText))
   throw Error("生成内容包含 HTML 结束标记，不能安全内嵌")
-const dist = resolve(web, "dist"),
+const dist = resolve(web, trial ? "../target/peaks-ui/dist" : "dist"),
   site = resolve(dist, "site"),
   assets = resolve(site, "assets")
 const revision = hash(raw)

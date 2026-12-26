@@ -10,6 +10,7 @@
     "postbuild": "node --experimental-strip-types ../scripts/data/release.ts pack",
     "test": "node --test \"../tests/unit/*.test.cjs\"",
     "e2e": "node ../tests/e2e/smoke.mjs",
+    "e2e:peaks": "node ../tests/e2e/peak-parity.mjs",
     "lint": "eslint --flag unstable_native_nodejs_ts_config . --max-warnings 0 && prettier --check \"*.json\" \"*.ts\" \"*.tsx\" \"lib/*.ts\" \"components/**/*.tsx\"",
     "format": "prettier --write \"*.json\" \"*.ts\" \"*.tsx\" \"lib/*.ts\" \"components/**/*.tsx\""
   },

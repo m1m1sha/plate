@@ -126,6 +126,41 @@ export const PlateProject = (function () {
         "无效手绘线段",
       )
     }
+    const audit = s.auto.audit
+    if (audit != null) {
+      check(
+        record(audit) &&
+          typeof audit.key === "string" &&
+          list(audit.checks, 4096) &&
+          [audit.sx, audit.sy].every((v) => num(v, 2) && v >= 0.5),
+        "外框核对参数无效",
+      )
+      if (audit.locked != null)
+        check(
+          list(audit.locked, 4096) &&
+            audit.locked.every((k) => typeof k === "string" && /^[0-9]{1,3}:[0-9]{1,3}$/.test(k)),
+          "校准记录损坏",
+        )
+      if (audit.applied != null) check(typeof audit.applied === "boolean", "校正记录损坏")
+      const ids = new Set<string>()
+      for (const item of audit.checks) {
+        check(
+          record(item) &&
+            id(item.a) &&
+            id(item.b) &&
+            item.a < 512 &&
+            item.b < 512 &&
+            item.a !== item.b &&
+            num(item.mm) &&
+            item.mm > 0 &&
+            (item.use === "fit" || item.use === "check"),
+          "实测距离无效",
+        )
+        const key = [item.a, item.b].sort().join(":")
+        check(!ids.has(key), "同一距离不可重复使用")
+        ids.add(key)
+      }
+    }
     const size = s.auto.sizeMm
     check(size == null || (point(size) && size.every((n) => n > 0)))
     if (s.crop != null)
@@ -186,11 +221,21 @@ export const PlateProject = (function () {
         check(
           typeof s.mode === "string" &&
             (["auto", "a4", "native"].includes(s.mode) ||
-              (/^measured:[0-9.]+$/.test(s.mode) &&
-                Number(s.mode.slice(9)) >= 1 &&
-                Number(s.mode.slice(9)) <= 1000)),
+              (/^measured:[0-9.]+(?::[0-9.]+)?$/.test(s.mode) &&
+                s.mode
+                  .split(":")
+                  .slice(1)
+                  .every((x) => Number(x) >= 1 && Number(x) <= 1000))),
           "无效标定尺度",
         )
+      if (s.profile != null) {
+        const p = s.profile
+        check(
+          record(p) &&
+            ["width", "height", "fx", "fy", "cx", "cy", "k1", "k2", "p1", "p2"].every((k) => num(p[k], 1e6)),
+          "相机配置无效",
+        )
+      }
       if (s.manual != null) check(typeof s.manual === "boolean")
       for (const k of ["focal", "thickness"])
         if (s[k] != null) check(["string", "number"].includes(typeof s[k]) && num(Number(s[k])))

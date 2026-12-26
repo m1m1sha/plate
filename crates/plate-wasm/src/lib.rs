@@ -12,11 +12,16 @@
 //!  "layout":{"layout_id":"S4-CORNERS",...},"layout_error":null,
 //!  "paper":{"format":"A4","a3_rms_px":7.7,"a4_rms_px":0.12,"sheets_used":4,"markers_used":16,"ambiguous":false},
 //!  "multitarget":{...},"multitarget_error":null,
-//!  "selfcal":{...},"selfcal_error":null}
+//!  "selfcal":{...},"selfcal_error":null,"selfcal_status":"completed","min_sheets":4}
 //! ```
 //! 仅输入非法（尺寸/缓冲区不匹配）返回 `ok:false`；识别流程内的错误（无角标、布局/求解失败、
 //! 自标定被拒绝等）放在对应 `*_error` 字段并给出结构化错误码，与 CLI 行为一致。
 //! 注意：`wasm32-unknown-unknown` 不提供系统时钟，浏览器端耗时由 JS 侧 `performance.now()` 计量。
+
+#[cfg(all(feature = "rectify-lab", target_arch = "wasm32"))]
+mod rectify_lab;
+#[cfg(any(test, all(feature = "peaks-lab", target_arch = "wasm32")))]
+mod vote_lab;
 
 use plate_core::accuracy::{
     AccuracyGate, MismatchAssessment, assess_model_mismatch_with_noise, gate_from_solution,
@@ -54,6 +59,8 @@ struct Analysis {
     mismatch_assessment: Option<MismatchAssessment>,
     selfcal: Option<SelfCalibratedSolution>,
     selfcal_error: Option<String>,
+    selfcal_status: &'static str,
+    min_sheets: usize,
 }
 
 fn invalid_input(detail: String) -> String {
@@ -80,6 +87,8 @@ fn invalid_input(detail: String) -> String {
         mismatch_assessment: None,
         selfcal: None,
         selfcal_error: None,
+        selfcal_status: "unavailable",
+        min_sheets: SelfCalOptions::default().min_sheets,
     };
     serde_json::to_string(&a).unwrap_or_else(|_| "{\"ok\":false}".to_string())
 }
@@ -132,10 +141,21 @@ fn analyze_gray_inner(gray: &[u8], width: u32, height: u32, f_px: Option<f64>) -
                 mismatch_assessment: None,
                 selfcal: None,
                 selfcal_error: None,
+                selfcal_status: "unavailable",
+                min_sheets: SelfCalOptions::default().min_sheets,
             };
             return serde_json::to_string(&a).unwrap_or_default();
         }
     };
+    analyze_markers(detections, width, height, f_px)
+}
+
+fn analyze_markers(
+    detections: Vec<MarkerDetection>,
+    width: u32,
+    height: u32,
+    f_px: Option<f64>,
+) -> String {
     let (layout, layout_error) = match identify_layout(&detections) {
         Ok(r) => (Some(r), None),
         Err(e) => (None, Some(e.to_string())),
@@ -149,15 +169,21 @@ fn analyze_gray_inner(gray: &[u8], width: u32, height: u32, f_px: Option<f64>) -
         .as_ref()
         .and_then(|p| estimate_noise_floor_px(&detections, p.format))
         .unwrap_or(0.0);
-    let (selfcal, selfcal_error) = match f_px {
-        Some(f) if f.is_finite() && f > 0.0 => {
+    let options = SelfCalOptions::default();
+    let min_sheets = options.min_sheets;
+    let (selfcal, selfcal_error, selfcal_status) = match (layout.as_ref(), f_px) {
+        (None, _) => (None, None, "unavailable"),
+        (Some(report), _) if report.sheets.len() < min_sheets => {
+            (None, None, "insufficient_sheets")
+        }
+        (Some(_), Some(f)) if f.is_finite() && f > 0.0 => {
             let cam = ImageCamera::centered(width, height, f);
-            match self_calibrate_multitarget(&detections, &cam, &SelfCalOptions::default()) {
-                Ok(r) => (Some(r), None),
-                Err(e) => (None, Some(e.to_string())),
+            match self_calibrate_multitarget(&detections, &cam, &options) {
+                Ok(r) => (Some(r), None, "completed"),
+                Err(e) => (None, Some(e.to_string()), "failed"),
             }
         }
-        _ => (None, None),
+        _ => (None, None, "missing_focal"),
     };
     // D2 门控评估最终采用解：已执行 D1 且未失配时用去畸变后的解，否则仍用原始联合解阻断
     let final_solution = selfcal
@@ -195,6 +221,8 @@ fn analyze_gray_inner(gray: &[u8], width: u32, height: u32, f_px: Option<f64>) -
         mismatch_assessment,
         selfcal,
         selfcal_error,
+        selfcal_status,
+        min_sheets,
     };
     serde_json::to_string(&a).unwrap_or_default()
 }
@@ -250,6 +278,36 @@ mod tests {
         let s = analyze_rgba(&[0u8; 8], 4, 4, None);
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["ok"], false);
+    }
+
+    #[test]
+    fn fewer_than_required_sheets_skip_only_distortion() {
+        use plate_core::{
+            decoder::{RefinePath, canonical_order},
+            multitarget::marker_local_corners_for,
+            paper::PaperFormat,
+        };
+        for sheets in 1..=3 {
+            let markers = (0..4 * sheets)
+                .map(|id| {
+                    let x = f64::from(id / 4) * 500.0;
+                    let corners = marker_local_corners_for(PaperFormat::A4, id).unwrap();
+                    MarkerDetection {
+                        id,
+                        corners_px: canonical_order(corners.map(|(u, v)| (2.0 * u + x, 2.0 * v))),
+                        hamming_distance: 0,
+                        dictionary: "DICT_4X4_50".into(),
+                        refine: RefinePath::Edges,
+                    }
+                })
+                .collect();
+            let out = analyze_markers(markers, 1600, 800, Some(1200.0));
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["selfcal_status"], "insufficient_sheets");
+            assert_eq!(v["min_sheets"], 4);
+            assert!(v["selfcal"].is_null() && v["selfcal_error"].is_null());
+            assert!(v["multitarget"]["plane_to_image"].is_array(), "{out}");
+        }
     }
 
     #[test]

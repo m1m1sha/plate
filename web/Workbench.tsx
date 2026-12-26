@@ -67,7 +67,7 @@ function Calibration() {
               <NativeSelectOption value="auto">自动判断</NativeSelectOption>
               <NativeSelectOption value="a4">A4 纸 · 兼容 A3 版式等比缩印</NativeSelectOption>
               <NativeSelectOption value="native">按识别版式原尺寸（含原版 A3）</NativeSelectOption>
-              <NativeSelectOption value="measured">按实测横向角标中心距校准</NativeSelectOption>
+              <NativeSelectOption value="measured">实测中心距 · 单轴或双轴</NativeSelectOption>
             </NativeSelect>
             <FieldDescription id="scaleNote">
               有打印留白时建议实测中心距。调整用纸后请重新标定。
@@ -82,6 +82,15 @@ function Calibration() {
               max="1000"
               step="any"
               placeholder="量取中心到中心"
+            />
+            <FieldLabel htmlFor="printedSpanY">左侧上下角标中心距（mm，可选）</FieldLabel>
+            <Input
+              type="number"
+              id="printedSpanY"
+              min="1"
+              max="1000"
+              step="any"
+              placeholder="留空时按横向等比校准"
             />
           </Field>
         </FieldGroup>
@@ -234,180 +243,207 @@ function Options() {
 
 export function Workbench() {
   return (
-    <div className="wb-col">
-      <Card
-        id="workbenchSection"
-        role="region"
-        aria-labelledby="wbTitle"
-        hidden
-        className="workbench-card gap-3 py-4"
+    <>
+      <dialog
+        id="wbCloseDialog"
+        aria-labelledby="wbCloseTitle"
+        aria-describedby="wbCloseText"
+        aria-modal="true"
       >
-        <CardHeader className="gap-3 px-4">
-          <div className="wb-heading">
-            <CardTitle id="wbTitle" role="heading" aria-level={2} className="flex items-center gap-2">
-              <Crosshair aria-hidden="true" className="size-4" />
-              摊平画布
-            </CardTitle>
-            <Button id="wbCloseBtn" type="button" size="sm" variant="outline">
-              关闭图片
-            </Button>
-            <Badge variant="secondary" id="wbStatusPill" className="pill info">
-              —
-            </Badge>
-          </div>
-          <div className="wb-head-actions">
-            <Button id="wbAutoExtractBtn" type="button" size="sm">
-              <ScanLine data-icon="inline-start" />
-              自动识别模板
-            </Button>
-            <Button id="wbRedetectTopBtn" type="button" size="sm" variant="outline">
-              <RefreshCw data-icon="inline-start" />
-              重新标定
-            </Button>
-            <Button id="wbSaveBtn" type="button" size="sm" title="Ctrl+S">
-              <Save data-icon="inline-start" />
-              保存编辑
-            </Button>
-            <ButtonGroup aria-label="图纸导出">
-              <Button id="wbDxfBtn" type="button" size="sm" variant="outline">
-                <FileDown data-icon="inline-start" />
-                DXF
+        <h2 id="wbCloseTitle">关闭图片</h2>
+        <p id="wbCloseText" />
+        <p id="wbCloseError" role="alert" />
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button type="button" variant="outline" id="wbCloseCancel">
+            取消
+          </Button>
+          <Button type="button" variant="destructive" id="wbCloseDiscard">
+            不保存并关闭
+          </Button>
+          <Button type="button" id="wbCloseSave">
+            保存并关闭
+          </Button>
+        </div>
+      </dialog>
+      <div className="wb-col">
+        <Card
+          id="workbenchSection"
+          role="region"
+          aria-labelledby="wbTitle"
+          hidden
+          className="workbench-card gap-3 py-4"
+        >
+          <CardHeader className="gap-3 px-4">
+            <div className="wb-heading">
+              <CardTitle id="wbTitle" role="heading" aria-level={2} className="flex items-center gap-2">
+                <Crosshair aria-hidden="true" className="size-4" />
+                摊平画布
+              </CardTitle>
+              <Button aria-haspopup="dialog" id="wbCloseBtn" type="button" size="sm" variant="outline">
+                关闭图片
               </Button>
-              <Button id="wbPngBtn" type="button" size="sm" variant="outline">
-                <FileImage data-icon="inline-start" />
-                PNG
+              <Badge variant="secondary" id="wbStatusPill" className="pill info">
+                —
+              </Badge>
+            </div>
+            <div className="wb-head-actions">
+              <Button id="wbAutoExtractBtn" type="button" size="sm">
+                <ScanLine data-icon="inline-start" />
+                自动识别模板
               </Button>
-              <Button id="wbExportAllBtn" type="button" size="sm" variant="outline">
-                <Download data-icon="inline-start" />
-                全部导出
+              <Button id="wbRedetectTopBtn" type="button" size="sm" variant="outline">
+                <RefreshCw data-icon="inline-start" />
+                重新标定
               </Button>
-            </ButtonGroup>
-          </div>
-          <Separator />
-          <div id="projectTools" role="group" aria-label="项目与批量操作">
-            <Button id="projectSave" type="button" size="sm" variant="ghost">
-              <Save data-icon="inline-start" />
-              保存项目
-            </Button>
-            <Button id="projectOpen" type="button" size="sm" variant="ghost">
-              <FolderOpen data-icon="inline-start" />
-              打开项目
-            </Button>
-            <Button id="batchExport" type="button" size="sm" variant="ghost">
-              <Archive data-icon="inline-start" />
-              批量导出
-            </Button>
-            <Button id="fusionOpen" type="button" size="sm" variant="secondary" aria-controls="fusionPanel">
-              <Layers data-icon="inline-start" />
-              当前组多图融合
-            </Button>
-          </div>
-          <section id="fusionPanel" hidden aria-label="当前组多图融合" />
-          <Calibration />
-          <CardDescription id="wbHint">
-            滚轮缩放 · 空格拖动平移 · <Kbd>Esc</Kbd> 收段 · 按住 <Kbd>B</Kbd> 对比底图
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="flex min-w-0 flex-col gap-2 px-4">
-          <div className="line-actions flex flex-wrap items-center gap-2" role="group" aria-label="线段操作">
-            {(
-              [
-                ["extend", "定长延长", MoveRight],
-                ["reach", "延至边界", ArrowRightToLine],
-                ["meet", "两线交接", GitMerge],
-                ["trim", "修剪", Scissors],
-              ] as const
-            ).map(([key, title, Icon]) => (
-              <Button
-                key={key}
-                type="button"
-                data-tool={key}
-                className="tool"
-                variant="outline"
-                size="sm"
-                aria-pressed="false"
-              >
-                <Icon data-icon="inline-start" />
-                {title}
+              <Button id="wbSaveBtn" type="button" size="sm" title="Ctrl+S">
+                <Save data-icon="inline-start" />
+                保存编辑
               </Button>
-            ))}
-            <label className="flex items-center gap-2 text-xs">
-              增加量
-              <Input
-                id="wbExtendMm"
-                className="w-24"
-                type="number"
-                min="0.001"
-                max="10000"
-                step="any"
-                defaultValue={10}
-              />
-              mm
-            </label>
-          </div>
-          <div className="wb-layout">
-            <div className="wb-tools" role="group" aria-label="画布工具">
-              {tools.map(([key, title, hotkey, Icon, hint]) => (
+              <ButtonGroup aria-label="图纸导出">
+                <Button id="wbDxfBtn" type="button" size="sm" variant="outline">
+                  <FileDown data-icon="inline-start" />
+                  DXF
+                </Button>
+                <Button id="wbPngBtn" type="button" size="sm" variant="outline">
+                  <FileImage data-icon="inline-start" />
+                  PNG
+                </Button>
+                <Button id="wbExportAllBtn" type="button" size="sm" variant="outline">
+                  <Download data-icon="inline-start" />
+                  全部导出
+                </Button>
+              </ButtonGroup>
+            </div>
+            <Separator />
+            <div id="projectTools" role="group" aria-label="项目与批量操作">
+              <Button id="projectSave" type="button" size="sm" variant="ghost">
+                <Save data-icon="inline-start" />
+                保存项目
+              </Button>
+              <Button id="projectOpen" type="button" size="sm" variant="ghost">
+                <FolderOpen data-icon="inline-start" />
+                打开项目
+              </Button>
+              <Button id="batchExport" type="button" size="sm" variant="ghost">
+                <Archive data-icon="inline-start" />
+                批量导出
+              </Button>
+              <Button id="fusionOpen" type="button" size="sm" variant="secondary" aria-controls="fusionPanel">
+                <Layers data-icon="inline-start" />
+                当前组多图融合
+              </Button>
+            </div>
+            <section id="fusionPanel" hidden aria-label="当前组多图融合" />
+            <Calibration />
+            <CardDescription id="wbHint">
+              滚轮缩放 · 空格拖动平移 · <Kbd>Esc</Kbd> 收段 · 按住 <Kbd>B</Kbd> 对比底图
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex min-w-0 flex-col gap-2 px-4">
+            <div
+              className="line-actions flex flex-wrap items-center gap-2"
+              role="group"
+              aria-label="线段操作"
+            >
+              {(
+                [
+                  ["extend", "定长延长", MoveRight],
+                  ["reach", "延至边界", ArrowRightToLine],
+                  ["meet", "两线交接", GitMerge],
+                  ["trim", "修剪", Scissors],
+                ] as const
+              ).map(([key, title, Icon]) => (
                 <Button
                   key={key}
                   type="button"
-                  variant="ghost"
-                  size="sm"
-                  className={cn("tool", key === "browse" && "active")}
                   data-tool={key}
-                  id={key === "edit" ? "wbEditBtn" : key === "delete" ? "wbDeleteBtn" : undefined}
-                  title={hint}
-                  aria-keyshortcuts={hotkey}
-                  aria-pressed={key === "browse"}
+                  className="tool"
+                  variant="outline"
+                  size="sm"
+                  aria-pressed="false"
                 >
-                  <Icon className="tool-icon" data-icon="inline-start" aria-hidden="true" />
-                  <span className="tool-text">{title}</span>
-                  <Kbd className="tool-key">{hotkey}</Kbd>
+                  <Icon data-icon="inline-start" />
+                  {title}
                 </Button>
               ))}
+              <label className="flex items-center gap-2 text-xs">
+                增加量
+                <Input
+                  id="wbExtendMm"
+                  className="w-24"
+                  type="number"
+                  min="0.001"
+                  max="10000"
+                  step="any"
+                  defaultValue={10}
+                />
+                mm
+              </label>
             </div>
-            <div className="wb-stage" id="wbStage">
-              <canvas id="wbGlCanvas" aria-label="摊平模板与可编辑线段" aria-describedby="wbHint" />
-              <canvas id="wbOverlayCanvas" aria-hidden="true" />
-              <div className="wb-stage-hint" id="wbStageHint" />
+            <div className="wb-layout">
+              <div className="wb-tools" role="group" aria-label="画布工具">
+                {tools.map(([key, title, hotkey, Icon, hint]) => (
+                  <Button
+                    key={key}
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className={cn("tool", key === "browse" && "active")}
+                    data-tool={key}
+                    id={key === "edit" ? "wbEditBtn" : key === "delete" ? "wbDeleteBtn" : undefined}
+                    title={hint}
+                    aria-keyshortcuts={hotkey}
+                    aria-pressed={key === "browse"}
+                  >
+                    <Icon className="tool-icon" data-icon="inline-start" aria-hidden="true" />
+                    <span className="tool-text">{title}</span>
+                    <Kbd className="tool-key">{hotkey}</Kbd>
+                  </Button>
+                ))}
+              </div>
+              <div className="wb-stage" id="wbStage">
+                <canvas id="wbGlCanvas" aria-label="摊平模板与可编辑线段" aria-describedby="wbHint" />
+                <canvas id="wbOverlayCanvas" aria-hidden="true" />
+                <div className="wb-stage-hint" id="wbStageHint" />
+              </div>
             </div>
+            <Alert id="riskMapLegend" hidden>
+              <AlertTitle>局部风险 · 非毫米误差</AlertTitle>
+              <AlertDescription>
+                <span id="riskAdvice" />
+                <span id="riskCursor" />
+              </AlertDescription>
+            </Alert>
+            <div className="wb-statusbar">
+              <span id="wbCoord">鼠标：—</span>
+              <span id="wbZoom">倍率：—</span>
+              <Badge id="wbExtrap" className="pill ok">
+                有效标靶区
+              </Badge>
+              <Badge id="wbSnapState" className="pill info">
+                吸附：关
+              </Badge>
+              <Badge id="wbPickState" className="pill info" hidden>
+                点选线段：—
+              </Badge>
+              <span className="wb-shortcuts">Backspace 退点 · Alt + 单击删除节点</span>
+            </div>
+            <p className="feedback" id="wbFeedback" role="status" aria-live="polite" />
+          </CardContent>
+          <div className="wb-batch" id="wbBatchBar" hidden>
+            <span id="wbBatchText" role="status">
+              批量识别中…
+            </span>
+            <div className="progress">
+              <i id="wbBatchProgress" />
+            </div>
+            <Button type="button" size="sm" variant="outline" id="wbBatchCancelBtn">
+              取消
+            </Button>
           </div>
-          <Alert id="riskMapLegend" hidden>
-            <AlertTitle>局部风险 · 非毫米误差</AlertTitle>
-            <AlertDescription>
-              <span id="riskAdvice" />
-              <span id="riskCursor" />
-            </AlertDescription>
-          </Alert>
-          <div className="wb-statusbar">
-            <span id="wbCoord">鼠标：—</span>
-            <span id="wbZoom">倍率：—</span>
-            <Badge id="wbExtrap" className="pill ok">
-              有效标靶区
-            </Badge>
-            <Badge id="wbSnapState" className="pill info">
-              吸附：关
-            </Badge>
-            <Badge id="wbPickState" className="pill info" hidden>
-              点选线段：—
-            </Badge>
-            <span className="wb-shortcuts">Backspace 退点 · Alt + 单击删除节点</span>
-          </div>
-          <p className="feedback" id="wbFeedback" role="status" aria-live="polite" />
-        </CardContent>
-        <div className="wb-batch" id="wbBatchBar" hidden>
-          <span id="wbBatchText" role="status">
-            批量识别中…
-          </span>
-          <div className="progress">
-            <i id="wbBatchProgress" />
-          </div>
-          <Button type="button" size="sm" variant="outline" id="wbBatchCancelBtn">
-            取消
-          </Button>
-        </div>
-        <Options />
-      </Card>
-    </div>
+          <Options />
+        </Card>
+      </div>
+    </>
   )
 }

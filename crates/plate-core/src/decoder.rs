@@ -174,25 +174,24 @@ impl ArucoRsDecoder {
             det.poly_epsilon = eps;
             det.min_edge_length = min_edge;
             let found = det.detect(&buf);
-            let hamming_sum: i32 = found.iter().map(|m| m.hamming_distance).sum();
-            let score = (found.len() as i32, -hamming_sum);
+            let mut unique = Vec::with_capacity(found.len());
+            Self::merge_dets(
+                &mut unique,
+                found.iter().map(|m| {
+                    (
+                        m.id,
+                        std::array::from_fn(|k| (m.corners[k].x as f64, m.corners[k].y as f64)),
+                        m.hamming_distance,
+                    )
+                }),
+            );
+            let score = (
+                unique.len() as i32,
+                -unique.iter().map(|d| d.2).sum::<i32>(),
+            );
             if score > best_score {
                 best_score = score;
-                best_raw = found
-                    .iter()
-                    .map(|m| {
-                        (
-                            m.id,
-                            [
-                                (m.corners[0].x as f64, m.corners[0].y as f64),
-                                (m.corners[1].x as f64, m.corners[1].y as f64),
-                                (m.corners[2].x as f64, m.corners[2].y as f64),
-                                (m.corners[3].x as f64, m.corners[3].y as f64),
-                            ],
-                            m.hamming_distance,
-                        )
-                    })
-                    .collect();
+                best_raw = unique;
             }
             // 自适应扫描：首个配置已检出 ≥3 个角标时不再扫描其余配置（原生 12MP 省 5 倍耗时）
             if !saw_first {
@@ -217,10 +216,29 @@ impl ArucoRsDecoder {
         rot
     }
 
-    /// 按 id 合并（重复取汉明更小者）
-    fn merge_dets(a: &mut Vec<RawDetection>, b: Vec<RawDetection>) {
+    // 同号且四角可按循环或逆序对应才算同一观测。阈值取较短边的 12%，至多 8 px。
+    fn coincident(a: &Corners, b: &Corners) -> bool {
+        let dist = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1);
+        let side = |q: &Corners| {
+            (0..4)
+                .map(|i| dist(q[i], q[(i + 1) % 4]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        let tol = (0.12 * side(a).min(side(b))).min(8.0);
+        tol > 0.0
+            && (0..4).any(|start| {
+                [1, 3]
+                    .into_iter()
+                    .any(|step| (0..4).all(|i| dist(a[i], b[(start + i * step) % 4]) <= tol))
+            })
+    }
+    /// 同位置首选较小汉明距离，同分保留首个候选。
+    fn merge_dets(a: &mut Vec<RawDetection>, b: impl IntoIterator<Item = RawDetection>) {
         for (id, quad, ham) in b {
-            match a.iter_mut().find(|(eid, _, _)| *eid == id) {
+            match a
+                .iter_mut()
+                .find(|(eid, old, _)| *eid == id && Self::coincident(old, &quad))
+            {
                 Some(e) => {
                     if ham < e.2 {
                         *e = (id, quad, ham);
@@ -338,7 +356,10 @@ impl ArucoRsDecoder {
                             .min(tw as f64 - lx)
                             .min(th as f64 - ly);
                     }
-                    match found.iter_mut().find(|e| e.0 == id) {
+                    match found
+                        .iter_mut()
+                        .find(|e| e.0 == id && Self::coincident(&e.1, &quad))
+                    {
                         Some(e) => {
                             if ham < e.2 || (ham == e.2 && margin > e.3) {
                                 *e = (id, quad, ham, margin);
@@ -619,6 +640,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn merge_preserves_distinct_positions_and_ids() {
+        let mut a = mk_raw(&[(100., 100.)], 76.);
+        let mut b = a[0].1;
+        b.rotate_left(1);
+        b.reverse();
+        for p in &mut b {
+            p.0 += 1.;
+        }
+        a[0].2 = 1;
+        let near = (0, b, 0);
+        let far = mk_raw(&[(180., 100.)], 76.)[0];
+        ArucoRsDecoder::merge_dets(&mut a, vec![near, far, (1, b, 0), near]);
+        assert_eq!(a, vec![near, far, (1, b, 0)]);
+        let mut offset = near.1;
+        offset[0].1 += 12.;
+        assert!(!ArucoRsDecoder::coincident(&near.1, &offset));
+    }
     fn mk_raw(centers: &[(f64, f64)], edge: f64) -> Vec<RawDetection> {
         let h = edge / 2.0;
         centers

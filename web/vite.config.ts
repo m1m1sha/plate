@@ -4,7 +4,8 @@ import { resolve } from "node:path"
 import { readFile } from "node:fs/promises"
 import { ui, web, renderPage } from "./render-page.ts"
 
-import { buildWasm, wasmDir, workerGlue } from "./wasm-build.ts"
+import { peaksLab } from "./peaks-lab.ts"
+import { trial, buildWasm, wasmDir, workerGlue } from "./wasm-build.ts"
 
 const external = ["plate_wasm.js", "plate_wasm_bg.wasm", "plate_wasm_data.js"]
 const classic = external.slice(0, 1).map((p) => `<script src="/assets/${p}"></script>`)
@@ -64,11 +65,17 @@ function wasmGlue(): Plugin {
 
 export default defineConfig({
   root: web,
+  define: {
+    __PLATE_PEAKS__: JSON.stringify(trial),
+    __PLATE_ACTIVE_CLOCK__: JSON.stringify(process.env.PLATE_ACTIVE_CLOCK === "1"),
+    __PLATE_IDLE_PIXELS__: process.env.PLATE_SCAN_IDLE === "1" ? "12000000" : "0",
+    __PLATE_IDLE_MS__: "30000",
+  },
   publicDir: false,
   base: "./",
   cacheDir: resolve(ui, "node_modules/.vite"),
-  plugins: [tailwindcss(), development, wasmGlue()],
-  worker: { plugins: () => [wasmGlue()] },
+  plugins: [tailwindcss(), development, wasmGlue(), peaksLab(ui, trial)],
+  worker: { plugins: () => [wasmGlue(), peaksLab(ui, trial)] },
   server: { host: "127.0.0.1", fs: { strict: true, allow: [web] } },
   optimizeDeps: { entries: ["lib/client.ts"] },
   build: {

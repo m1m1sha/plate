@@ -1,4 +1,7 @@
 // 组内操作始终以原始观测为输入，融合预览不覆盖任何源照片。
+import { reviewEvidence, digestPhoto } from "./observation-review.ts"
+import { readAnchorHistory } from "./anchor-history.ts"
+import { checkPlanReferences } from "./plan-references.ts"
 export const PlateStudio = (function () {
   "use strict"
   type Point = [number, number]
@@ -20,7 +23,7 @@ export const PlateStudio = (function () {
     H: number[][]
     sheets: Point[][]
     snapshot: Drawing
-    res: { ok?: boolean; printScale?: { approximate?: boolean } }
+    res: { ok?: boolean; correction?: number[]; printScale?: { approximate?: boolean } }
     assessment?: { text: string }
   }
   interface Replacement {
@@ -36,7 +39,6 @@ export const PlateStudio = (function () {
     approvedAt?: number
     parts?: boolean
     natural?: boolean
-    fused?: Drawing & Pick<Solution, "seams" | "transforms">
   }
   type Seam = {
     source: number
@@ -89,7 +91,13 @@ export const PlateStudio = (function () {
   }
   type Archive = {
     rows: ProjectPhoto[]
-    meta: { activeIndex: number; target: number; tools?: Settings; plans?: [number, Plan][] }
+    meta: {
+      anchorHistory?: unknown
+      activeIndex: number
+      target: number
+      tools?: Settings
+      plans?: [number, Plan][]
+    }
   }
   const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e))
   function context(c: HTMLCanvasElement): CanvasRenderingContext2D {
@@ -105,6 +113,7 @@ export const PlateStudio = (function () {
   let active = false,
     epoch = 0,
     analysis: AbortController | null = null
+  let history: ReturnType<typeof readAnchorHistory>
   const plans = new Map<number, Plan>()
   function make<T extends keyof Tags>(tag: T, text?: string | null, cls?: string): Tags[T] {
     const n = ["button", "primary", "ghost", "select", "input", "alert"].includes(tag)
@@ -129,12 +138,19 @@ export const PlateStudio = (function () {
     status.setAttribute("role", error ? "alert" : "status")
     status.textContent = text
   }
+  function releaseCanvas(c: HTMLCanvasElement) {
+    c.width = c.height = 0
+  }
+  function releaseViews(container: Element) {
+    container.querySelectorAll("canvas").forEach(releaseCanvas)
+  }
   function invalidate() {
     epoch++
     analysis?.abort()
     analysis = null
     if (panel) {
       panel.hidden = true
+      releaseViews(panel)
       panel.replaceChildren()
     }
   }
@@ -179,11 +195,23 @@ export const PlateStudio = (function () {
     return group.find((r) => r.primary)!
   }
   function keyOf(group: Photo[]) {
-    return JSON.stringify(group.map((r) => [r.index, r.primary, r.frame]))
+    return JSON.stringify(
+      group.map((r) => [
+        r.index,
+        r.primary,
+        r.res?.correction?.some((k) => k !== 1) ? JSON.stringify([r.frame, r.res.correction]) : r.frame,
+      ]),
+    )
   }
   function planFor(group: Photo[]) {
     const id = group[0].group,
       key = keyOf(group)
+    if (deferred.has(id)) {
+      if (!group.every((r) => r.res?.ok)) throw Error("请先完成原项目恢复，再修改融合方案")
+      const stored = deferred.get(id)!
+      discardGroup(id)
+      if (stored.key === key) plans.set(id, stored)
+    }
     let plan = plans.get(id)
     if (!plan || plan.key !== key) {
       plan = { key, anchors: {}, replacements: [], confirmed: false }
@@ -362,23 +390,93 @@ export const PlateStudio = (function () {
       previewOnly: group.length > 1 && group.some((r) => r.res.printScale?.approximate),
     }
   }
+  // 中断恢复时，仅为另存保留未应用的项目输入，不让它们参与计算。
+  const deferred = new Map<number, Plan>()
+  let pendingSettings:
+    { target: number; tools?: Settings; index: number; edited: Set<keyof Settings | "target"> } | undefined
+  let pendingPrimary = new Map<number, { group: number; primary: boolean }>()
+  const switches: Record<keyof Settings, string> = {
+    ortho: "wbOrthoBtn",
+    endpointSnap: "wbEndpointBtn",
+    snap: "wbSnapBtn",
+    grid: "wbGridBtn",
+  }
+  const currentTools = (): Settings => ({
+    ortho: wb.ortho,
+    endpointSnap: wb.endpointSnap,
+    snap: wb.snap,
+    grid: wb.grid,
+  })
+  function discardGroup(id: number) {
+    plans.delete(id)
+    deferred.delete(id)
+    for (const [key, v] of pendingPrimary) if (v.group === id) pendingPrimary.delete(key)
+  }
+  function preserve(rows: ProjectPhoto[], meta: Archive["meta"]) {
+    pendingSettings = {
+      target: meta.target,
+      tools: meta.tools,
+      index: meta.activeIndex,
+      edited: new Set(),
+    }
+    pendingPrimary = new Map(rows.map((r) => [r.index, { group: r.group, primary: r.primary }]))
+    for (const [id, p] of meta.plans ?? []) deferred.set(id, { ...p, confirmed: false })
+  }
   async function save() {
-    const rows = all(),
-      index = review.activeIndex()
+    const live = all(),
+      pending = pendingSettings,
+      tools = currentTools()
+    const rows = live.map((r) =>
+      pendingPrimary.get(r.index)?.group === r.group
+        ? { ...r, primary: pendingPrimary.get(r.index)!.primary }
+        : r,
+    )
+    const index = pending && rows[pending.index] ? pending.index : review.activeIndex()
+    if (pending?.tools)
+      for (const key of Object.keys(tools) as (keyof Settings)[])
+        if (!pending.edited.has(key) && typeof pending.tools[key] === "boolean")
+          tools[key] = pending.tools[key]
+    const kept = new Map([...deferred, ...plans])
+    const archivePlans: [number, Plan][] = []
+    for (const [id, p] of kept) {
+      const group = rows.filter((r) => r.group === id && !r.excluded)
+      if (group.length < 2 || !group.some((r) => r.primary)) continue
+      if (
+        !deferred.has(id) &&
+        (!group.every((r) => r.res?.ok && r.snapshot && r.frame) || keyOf(group) !== p.key)
+      )
+        continue
+      archivePlans.push([id, p])
+    }
+    checkPlanReferences(rows, archivePlans, index)
     info("正在打包原片及编辑数据…")
     const blob: Blob = await PlateProject.pack(rows, {
-      target: PlatePrecision.target,
+      ...(history === undefined ? {} : { anchorHistory: history }),
+      target:
+        pending && Number.isFinite(pending.target) && !pending.edited.has("target")
+          ? pending.target
+          : PlatePrecision.target,
       activeIndex: index,
-      plans: Array.from(plans).filter(
-        ([id, p]) => p.key === keyOf(rows.filter((r) => r.group === id && !r.excluded)),
-      ),
-      tools: { ortho: wb.ortho, endpointSnap: wb.endpointSnap, snap: wb.snap, grid: wb.grid },
+      tools,
+      plans: archivePlans.map(([id, p]) => [
+        id,
+        {
+          key: p.key,
+          anchors: p.anchors,
+          replacements: p.replacements,
+          natural: !!p.natural,
+          parts: !!p.parts,
+        },
+      ]),
     })
     download(blob, "样板项目.plate")
-    info(`已生成项目文件，包含原片 ${rows.length} 张、标定设置、分组和编辑。`)
+    info(
+      `已生成项目文件，包含原片 ${rows.length} 张、标定设置、分组和编辑。${deferred.size ? `已保留 ${deferred.size} 个待恢复融合方案，尚未应用。` : ""}`,
+    )
   }
   async function open(file: File) {
     const { rows, meta } = (await PlateProject.unpack(file)) as unknown as Archive
+    const incoming = readAnchorHistory(meta.anchorHistory)
     if (
       rows.some(
         (r, i) =>
@@ -420,18 +518,47 @@ export const PlateStudio = (function () {
         }))
     )
       throw Error("项目控制点或替边方案损坏")
-    if (wb.sourceFile && !window.confirm("打开项目会替换当前批次，是否继续？")) return
+    // 旧版批量导出也会为单图及失败组生成空缓存；无人工记录的非融合组无需还原。
+    if (meta.plans)
+      meta.plans = meta.plans.filter(([id, p]) => {
+        const members = rows.filter((r) => r.group === id && !r.excluded)
+        return (
+          !members.length ||
+          (members.length > 1 && members.some((r) => r.primary)) ||
+          Object.keys(p.anchors).length > 0 ||
+          p.replacements.length > 0
+        )
+      })
+    checkPlanReferences(rows, meta.plans, meta.activeIndex)
+    if ((wb.sourceFile || review.hasRows()) && !window.confirm("打开项目会替换当前批次，是否继续？")) return
     info("正在恢复项目，重新核对各图标定…")
-    const restored = await review.importRows(
+    const { restored, stopped } = await review.importRows(
       rows as unknown as import("./batch-review.ts").BatchRow[],
       meta.activeIndex,
+      () => {
+        history = incoming
+      },
     )
+    if (stopped || !restored.some((r) => r.res?.ok)) preserve(rows, meta)
+    if (stopped) {
+      const completed = restored.filter((r) => r.res?.ok).length
+      info(
+        `项目恢复已停止 · 已完成 ${completed}/${rows.length} 张。未应用项目容差、工具设置和融合方案，请重新打开原项目以完整恢复。`,
+        true,
+      )
+      return
+    }
+    if (!restored.some((r) => r.res?.ok)) {
+      info(`未能恢复可用照片 · 已保留 ${rows.length} 张原片和项目历史，可在批量复核中保存或重试。`, true)
+      return
+    }
     if (Number.isFinite(meta.target)) {
       const input = el("toleranceMm") as HTMLInputElement
       input.value = String(meta.target)
       input.dispatchEvent(new Event("input"))
       review.refresh()
     }
+    let skippedPlans = 0
     for (const entry of Array.isArray(meta.plans) ? meta.plans : []) {
       if (!Array.isArray(entry)) continue
       const [id, p] = entry
@@ -443,6 +570,20 @@ export const PlateStudio = (function () {
         typeof p.anchors !== "object"
       )
         continue
+      const group = restored.filter((r) => r.group === id && !r.excluded)
+      if (group.some((r) => !r.res?.ok)) {
+        for (const r of rows)
+          if (r.group === id) pendingPrimary.set(r.index, { group: id, primary: r.primary })
+        deferred.set(id, { ...p, confirmed: false })
+        continue
+      }
+      if (
+        group.some((r) => !r.res || !r.snapshot || !r.frame) ||
+        keyOf(group as unknown as Photo[]) !== p.key
+      ) {
+        skippedPlans++
+        continue
+      }
       plans.set(id, {
         natural: p.natural === true,
         parts: p.parts === true,
@@ -452,18 +593,16 @@ export const PlateStudio = (function () {
         confirmed: false,
       })
     }
-    const switches: Record<keyof Settings, string> = {
-      ortho: "wbOrthoBtn",
-      endpointSnap: "wbEndpointBtn",
-      snap: "wbSnapBtn",
-      grid: "wbGridBtn",
-    }
+
     for (const key of Object.keys(switches) as (keyof Settings)[]) {
       const id = switches[key]
       if (typeof meta.tools?.[key] === "boolean" && wb[key] !== meta.tools[key]) el(id).click()
     }
     const failed = restored.filter((r) => !r.res).length
-    info(`项目已打开 · ${rows.length} 张 · ${failed} 张需复核或重试。融合方案请重新预览确认。`, !!failed)
+    info(
+      `项目已打开 · ${rows.length} 张 · ${failed} 张需复核或重试。${skippedPlans ? `已跳过 ${skippedPlans} 个标定变化或失效的融合方案。` : ""}融合方案请重新预览确认。`,
+      !!failed || !!skippedPlans,
+    )
   }
   async function batch() {
     const groups = byGroup(all()),
@@ -472,10 +611,24 @@ export const PlateStudio = (function () {
     let success = 0
     const ticket = epoch
     if (!groups.size) throw Error("没有未排除的照片")
+    const included = [...groups.values()].flat().sort((a, b) => a.index - b.index)
+    for (const row of included) {
+      await digestPhoto(row.file)
+      if (ticket !== epoch) throw Error("项目已更改，请重新导出")
+    }
+    if (included.length > 1)
+      report.push("全批次（不含排除项）", ...reviewEvidence(included, PlatePrecision.target, true))
     for (const [id, group] of groups) {
       info(`正在导出样板 ${id}…`)
+      let temporary: HTMLCanvasElement | undefined
       try {
+        if (ticket !== epoch) throw Error("项目已更改，请重新导出")
+        report.push(
+          `样板-${id} 原片复核`,
+          ...reviewEvidence(group, PlatePrecision.target).map((s) => "  " + s),
+        )
         const art = await build(group, planFor(group))
+        temporary = art.canvas
         if (art.previewOnly) throw Error("比例未实测，只能预览")
         const name = `样板-${id}`
         entries.push(
@@ -494,6 +647,8 @@ export const PlateStudio = (function () {
         for (const reason of art.result.warnings || []) report.push("  " + reason)
       } catch (e) {
         report.push(`样板-${id} 跳过：${errorText(e)}`)
+      } finally {
+        if (temporary) releaseCanvas(temporary)
       }
       if (ticket !== epoch) throw Error("项目已更改，请重新导出")
     }
@@ -614,7 +769,8 @@ export const PlateStudio = (function () {
     box.append(confirm, " 已核对为同一实物；匹配点在板面，使用固定靶时标靶未移动")
     const reset = () => {
       plan.confirmed = false
-      delete plan.fused
+
+      releaseViews(output)
       output.replaceChildren()
     }
     confirm.onchange = reset
@@ -663,6 +819,7 @@ export const PlateStudio = (function () {
     opt.append(autoMode, " 自动匹配纹理并联合配准（2–24 张，支持接力重叠）")
     const changeAlignment = () => {
       reset()
+      releaseViews(diagnostics)
       diagnostics.replaceChildren()
       ideas.replaceChildren()
     }
@@ -670,20 +827,27 @@ export const PlateStudio = (function () {
       plan.natural = autoMode.checked
       changeAlignment()
     }
-    let controller: AbortController | null = null
-    const cancel = button("停止分析", "stopAlignment", () => controller?.abort())
+    const cancel = button("停止分析", "stopAlignment", () => analysis?.abort())
     cancel.hidden = true
+    function lockAnalysis() {
+      const previous = Array.from(panel.querySelectorAll<Controls>("button,select,input")).filter(
+        (n) => n !== cancel && !n.disabled,
+      )
+      previous.forEach((n) => (n.disabled = true))
+      boards.inert = true
+      cancel.hidden = false
+      return () => {
+        previous.forEach((n) => (n.disabled = false))
+        boards.inert = false
+        cancel.hidden = true
+      }
+    }
     const test = button("分析匹配与边缘", "analyzeAlignment", () =>
       task(async () => {
         if (pending) throw Error("请先完成或撤销当前点对")
         changeAlignment()
-        controller = analysis = new AbortController()
-        cancel.hidden = false
-        const previous = Array.from(panel.querySelectorAll<Controls>("button,select,input")).filter(
-          (n) => n !== cancel && !n.disabled,
-        )
-        previous.forEach((n) => (n.disabled = true))
-        boards.inert = true
+        const controller = (analysis = new AbortController())
+        const unlock = lockAnalysis()
         try {
           const tolerance = PlatePrecision.target
           const data = await PlateAlign.analyze(group, {
@@ -758,14 +922,13 @@ export const PlateStudio = (function () {
               : "未发现质量明显更好的对应边，保留主图。",
           )
         } catch (e) {
-          if (token === epoch)
+          if (token === epoch) {
+            changeAlignment()
             info(e instanceof Error && e.name === "AbortError" ? "已取消分析" : errorText(e), true)
+          }
         } finally {
-          previous.forEach((n) => (n.disabled = false))
-          boards.inert = false
-          cancel.hidden = true
+          unlock()
           if (analysis === controller) analysis = null
-          controller = null
         }
       }),
     )
@@ -805,6 +968,7 @@ export const PlateStudio = (function () {
                 m.canvas.style.cursor = "default"
                 box.append(f.figure)
               }
+              releaseViews(diagnostics)
               diagnostics.querySelector(".fusion-pair")?.remove()
               diagnostics.append(box)
             }),
@@ -816,8 +980,8 @@ export const PlateStudio = (function () {
       const dest = (s.other ?? ref.index) + 1
       return `#${s.source + 1} ↔ #${dest} · ${{ features: "纹理", manual: "人工", fixed: "固定靶", anchors: "人工", graph: "几何" }[s.method] || "几何"} · ${s.count ?? "—"} 个观测 · 最大偏差 ${s.maxMm.toFixed(3)} mm · RMS ${s.rmsMm.toFixed(3)} mm`
     }
+    const fields: HTMLInputElement[] = []
     function addNumeric() {
-      const fields: HTMLInputElement[] = []
       const entry = make("details"),
         row = make("div", null, "fusion-bar")
       entry.append(make("summary", "精确输入对应点（局部毫米坐标）"), row)
@@ -851,6 +1015,9 @@ export const PlateStudio = (function () {
       return entry
     }
     async function switchSource() {
+      const unlock = lockAnalysis()
+      cancel.hidden = true
+      fields.forEach((field) => (field.value = ""))
       source.disabled = true
       controls.inert = true
       boards.inert = true
@@ -859,7 +1026,11 @@ export const PlateStudio = (function () {
         const selected = group.find((r) => r.index === Number(source.value))
         if (!selected) throw Error("找不到补拍照片")
         const right = await view(selected)
-        if (token !== epoch) return
+        if (token !== epoch) {
+          releaseCanvas(right.canvas)
+          return
+        }
+        if (lb) releaseViews(lb.figure)
         other = selected
         otherEdge.replaceChildren(...labelEdges(other).map(([k, v]) => new Option(v, String(k))))
         pair = plan.anchors[other.index] ??= []
@@ -878,6 +1049,7 @@ export const PlateStudio = (function () {
         } else invalidate()
         throw e
       } finally {
+        unlock()
         source.disabled = false
         controls.inert = false
         boards.inert = false
@@ -928,11 +1100,15 @@ export const PlateStudio = (function () {
       if (pending) throw Error("请完成或撤销未配对的控制点。")
       reset()
       info("正在检查接缝并生成拼接图…")
-      panel.inert = true
+      const unlock = lockAnalysis()
       try {
         const art = await build(group, { ...plan, confirmed: true, approvedAt: PlatePrecision.target })
-        if (epoch !== token) return
+        if (epoch !== token) {
+          releaseCanvas(art.canvas)
+          return
+        }
         const result = art.result
+        if (result.graphSeams) releaseViews(diagnostics)
         if (result.graphSeams)
           diagnostics.replaceChildren(
             make("strong", "全局连接偏差"),
@@ -963,22 +1139,28 @@ export const PlateStudio = (function () {
         )
         plan.confirmed = true
         plan.approvedAt = PlatePrecision.target
-        plan.fused = {
-          auto: result.auto,
-          segments: result.segments,
-          seams: result.seams,
-          transforms: result.transforms,
-        }
+
         info(`已生成一份图纸。接缝复核线 ${result.limitMm} mm，跨图偏差不代表绝对测量精度。`)
+      } catch (error) {
+        if (token !== epoch) return
+        if (error instanceof Error && error.name === "AbortError") {
+          reset()
+          info("已取消拼接，未生成新图纸。", true)
+        } else throw error
       } finally {
-        panel.inert = false
+        unlock()
       }
     }
     const go = button("联合优化并拼接", "fusionRun", () => task(solve))
     panel.hidden = false
     panel.inert = false
+    const evidence = make("div")
+    evidence.id = "fusionEvidence"
+    evidence.setAttribute("role", "status")
+    for (const note of reviewEvidence(group, PlatePrecision.target)) evidence.append(make("p", note, "hint"))
     panel.replaceChildren(
       header,
+      evidence,
       partsLabel,
       alignment,
       diagnostics,
@@ -997,7 +1179,10 @@ export const PlateStudio = (function () {
     info("正在准备两张摊平预览…")
     try {
       const left = await view(ref)
-      if (token !== epoch) return
+      if (token !== epoch) {
+        releaseCanvas(left.canvas)
+        return
+      }
       la = pairView(left, `主图 #${ref.index + 1} · ${ref.file.name}`, (p) => {
         if (!pending) {
           info("先在右侧补拍图选点。", true)
@@ -1008,6 +1193,7 @@ export const PlateStudio = (function () {
         changeAlignment()
         update()
       })
+      boards.append(la.figure)
       await switchSource()
       if (token !== epoch) return
       info("核对边号和同名点后点击联合优化。原始编辑不会被覆盖。")
@@ -1034,47 +1220,82 @@ export const PlateStudio = (function () {
       if (file) task(() => open(file))
     }
     for (const id of ["projectOpen", "projectOpenStart"]) el(id).onclick = () => picker.click()
+    el("toleranceMm").addEventListener("plate-target-chosen", () => pendingSettings?.edited.add("target"))
+    for (const key of Object.keys(switches) as (keyof Settings)[])
+      el(switches[key]).addEventListener("click", (e) => {
+        if (e.isTrusted) pendingSettings?.edited.add(key)
+      })
+    el("batchReview").addEventListener("plate-selected", (event) => {
+      const index = (event as CustomEvent<number>).detail
+      if (pendingSettings) pendingSettings.index = index
+    })
+    el("batchReview").addEventListener("plate-retried", (event) => {
+      const members = (event as CustomEvent<Photo[]>).detail
+      if (!members.length || !members.every((r) => r.res?.ok)) return
+      const id = members[0].group
+      const head = members.find((r) => {
+        const prior = pendingPrimary.get(r.index)
+        return prior?.group === id && prior.primary
+      })
+      if (!head) return
+      for (const r of members) r.primary = r === head
+      const stored = deferred.get(id)
+      discardGroup(id)
+      if (stored && stored.key === keyOf(members)) plans.set(id, stored)
+    })
     el("projectSave").onclick = () => task(save)
     el("projectSave").title = "包含原始照片，请妥善保存"
     el("fusionOpen").onclick = () => task(editor)
     el("batchExport").onclick = () => task(batch)
     el("batchReview").addEventListener("plate-revised", (e) => {
-      plans.delete((e as CustomEvent<number>).detail)
+      discardGroup((e as CustomEvent<number>).detail)
       invalidate()
     })
     el("batchReview").addEventListener("plate-reset", () => {
+      history = undefined
+      deferred.clear()
+      pendingPrimary.clear()
+      pendingSettings = undefined
       plans.clear()
+      PlateAlign.clearCache()
       invalidate()
     })
     el("batchReview").addEventListener("plate-close", (event) => {
       const { detail } = event as CustomEvent<CloseInfo>
       invalidate()
       const index = new Map(detail.indices.map((old, i) => [old, i]))
-      for (const [id, p] of plans) {
-        if (detail.removed.includes(id)) {
-          plans.delete(id)
-          continue
+      for (const id of detail.removed) discardGroup(id)
+      if (pendingSettings) pendingSettings.index = index.get(pendingSettings.index) ?? 0
+      pendingPrimary = new Map(
+        detail.indices.flatMap((old, i) =>
+          pendingPrimary.has(old) ? [[i, pendingPrimary.get(old)!] as const] : [],
+        ),
+      )
+      for (const store of [plans, deferred])
+        for (const [id, p] of store) {
+          try {
+            const key: [number, boolean, string][] = JSON.parse(p.key)
+            if (key.some(([i]) => !index.has(i))) throw Error()
+            p.key = JSON.stringify(key.map(([i, ...rest]) => [index.get(i), ...rest]))
+            p.anchors = Object.fromEntries(
+              Object.entries(p.anchors)
+                .filter(([k]) => index.has(+k))
+                .map(([k, v]) => [index.get(+k), v]),
+            )
+            p.replacements = p.replacements
+              .filter((t) => index.has(t.source))
+              .map((t) => ({ ...t, source: index.get(t.source)! }))
+            p.confirmed = false
+          } catch {
+            store.delete(id)
+          }
         }
-        try {
-          const key: [number, boolean, string][] = JSON.parse(p.key)
-          if (key.some(([i]) => !index.has(i))) throw Error()
-          p.key = JSON.stringify(key.map(([i, ...rest]) => [index.get(i), ...rest]))
-          p.anchors = Object.fromEntries(
-            Object.entries(p.anchors)
-              .filter(([k]) => index.has(+k))
-              .map(([k, v]) => [index.get(+k), v]),
-          )
-          p.replacements = p.replacements
-            .filter((t) => index.has(t.source))
-            .map((t) => ({ ...t, source: index.get(t.source)! }))
-          p.confirmed = false
-          delete p.fused
-        } catch {
-          plans.delete(id)
-        }
-      }
     })
-    el("batchReview").addEventListener("plate-regroup", invalidate)
+    el("batchReview").addEventListener("plate-regroup", (event) => {
+      const ids = (event as CustomEvent<number[]>).detail
+      for (const id of ids) discardGroup(id)
+      invalidate()
+    })
   }
   return { init, invalidate, busy: () => active }
 })()

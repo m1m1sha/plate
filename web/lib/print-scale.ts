@@ -216,6 +216,20 @@ export const PlatePrintScale = (function () {
       const span = Number(mode.split(":")[1])
       if (!Number.isFinite(span) || span < 1 || span > 1000)
         throw Error("请输入有效横向角标中心距（1–1000 mm）")
+      const parts = mode.split(":")
+      if (parts.length > 2) {
+        const h = Number(parts[2]),
+          factorY = h / (fmt === "A3" ? 300 : 235)
+        if (
+          parts.length !== 3 ||
+          !Number.isFinite(h) ||
+          h < 1 ||
+          h > 1000 ||
+          Math.abs(factorY / (span / ref) - 1) > 0.1
+        )
+          throw Error("请核对纵向中心距，横纵缩放差不得超过 10%")
+        return { mode, factor: span / ref, factorY, note: `${fmt} 实测横距 ${span} mm、纵距 ${h} mm` }
+      }
       return { mode, factor: span / ref, note: `${fmt} 版式 · 实测中心距 ${span} mm` }
     }
     if (fmt !== "A3") return standard
@@ -248,17 +262,17 @@ export const PlatePrintScale = (function () {
       bounds: reliable ? bounds : null,
     }
   }
-  function transform(H: number[][], k: number) {
-    return H.map(([a, b, c]) => [a / k, b / k, c])
+  function transform(H: number[][], k: number, ky = k) {
+    return H.map(([a, b, c]) => [a / k, b / ky, c])
   }
-  function rescale(wb: Workbench, k: number) {
-    if (k === 1) return
+  function rescale(wb: Workbench, k: number, ky = k) {
+    if (k === 1 && ky === 1) return
     const seen = new Set<XY>()
     function point(p?: XY | null) {
       if (p && !seen.has(p)) {
         seen.add(p)
         p[0] *= k
-        p[1] *= k
+        p[1] *= ky
       }
     }
     function convert(s: Snapshot) {
@@ -266,9 +280,10 @@ export const PlatePrintScale = (function () {
         s.segments[kind].forEach((e) => e.points.forEach(point))
         s.auto[kind].forEach((e) => e.forEach(point))
       }
-      point(s.auto.sizeMm)
+      if (ky === k) point(s.auto.sizeMm)
+      else s.auto.sizeMm = null
       s.active.forEach(point)
-      if (s.crop) s.crop = s.crop.map((v) => v * k)
+      if (s.crop) s.crop = s.crop.map((v, i) => v * (i % 2 ? ky : k))
     }
     convert(wb)
     wb.history.forEach(convert)

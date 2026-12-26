@@ -11,6 +11,8 @@ pub mod layout;
 pub mod metrics;
 pub mod multitarget;
 pub mod paper;
+#[doc(hidden)]
+pub mod rectify;
 pub mod vectorize;
 
 pub use accuracy::{

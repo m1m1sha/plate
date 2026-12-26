@@ -42,6 +42,8 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Check public source manifest before installation
+        run: node scripts/data/check-source.mjs --index
       - name: Prepare locked toolchain
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
@@ -64,8 +66,13 @@ jobs:
         run: |
           npm --prefix web exec -- playwright install --with-deps chromium
           npm --prefix web run e2e
+      - name: Compare default and isolated WASM peak builds
+        run: |
+          PLATE_PEAKS_LAB=1 npm --prefix web run build
+          npm --prefix web run e2e:peaks
       - name: Verify release payload
         run: |
+          node scripts/data/check-source.mjs --zip
           test -s web/dist/site/index.html
           cd web/dist/release
           sha256sum --strict --check SHA256SUMS.txt

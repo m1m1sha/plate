@@ -136,7 +136,15 @@ pub fn identify_layout(detections: &[MarkerDetection]) -> Result<LayoutReport, A
     let mut invalid: BTreeSet<i32> = BTreeSet::new();
     for d in detections {
         if SheetRole::from_id(d.id).is_some() {
-            ids.insert(d.id);
+            if !ids.insert(d.id) {
+                return Err(ApiError::new(
+                    codes::D02_SPEC_CONFLICT,
+                    Severity::Blocking,
+                    "同一角标编号出现多个位置，无法确定唯一标定布局",
+                    "请移除重复标定纸或分开拍摄，并检查角标是否清晰",
+                    format!("duplicate marker id={}", d.id),
+                ));
+            }
         } else {
             invalid.insert(d.id);
         }

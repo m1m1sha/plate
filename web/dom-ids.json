@@ -106,5 +106,7 @@
   "wbLayerInnerBtn",
   "wbLoupeBtn",
   "wbLoupeZoomBtn",
-  "wbRedetectBtn"
+  "wbRedetectBtn",
+  "dimensionCheck",
+  "outlineMount"
 ]

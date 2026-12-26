@@ -115,7 +115,10 @@ function pack() {
   const { zipSync, unzipSync } = createRequire(
     resolve(root, "web/package.json"),
   )("fflate");
-  const dist = resolve(root, "web/dist"),
+  const dist = resolve(
+      root,
+      process.env.PLATE_PEAKS_LAB === "1" ? "target/peaks-ui/dist" : "web/dist",
+    ),
     dest = resolve(dist, "release");
   const assets = [
     "plate.bundle.js",

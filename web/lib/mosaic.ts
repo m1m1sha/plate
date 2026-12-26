@@ -172,7 +172,8 @@ export const PlateMosaic = (function () {
     const bounds = { minX, minY, maxX: minX + width * mmPerPx, maxY: minY + height * mmPerPx }
     return { bounds, width, height, mmPerPx }
   }
-  async function decode(row: ViewRow) {
+  async function decode(row: ViewRow, signal?: AbortSignal) {
+    check(signal)
     let bitmap: ImageBitmap | HTMLImageElement | undefined, url: string | undefined
     const scratch = document.createElement("canvas")
     try {
@@ -183,6 +184,7 @@ export const PlateMosaic = (function () {
         bitmap.src = url
         await bitmap.decode()
       }
+      check(signal)
       if (bitmap.width !== row.imgW || bitmap.height !== row.imgH)
         throw Error("拼接照片与标定尺寸或方向不一致")
       scratch.width = row.imgW
@@ -214,7 +216,7 @@ export const PlateMosaic = (function () {
         cam,
       } = view,
       { imgW: w, imgH: h } = row
-    const src = await decode(row)
+    const src = await decode(row, signal)
     const { bounds, width, height, mmPerPx: m } = grid,
       uv = [0, 0]
     const left = Math.max(0, Math.floor((view.minX - bounds.minX) / m))
@@ -229,8 +231,8 @@ export const PlateMosaic = (function () {
       peak = 0
     for (let j = top; j < bottom; j++) {
       if ((j - top) % 128 === 0) {
-        check(signal)
         if (j !== top) await pause()
+        check(signal)
       }
       const Y = bounds.minY + (j + 0.5) * m
       const A = a[1] * Y + a[2],

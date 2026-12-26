@@ -4,7 +4,8 @@ import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
-export const wasmDir = resolve(root, "web/.generated/wasm")
+export const trial = process.env.PLATE_PEAKS_LAB === "1"
+export const wasmDir = resolve(root, trial ? "target/peaks-ui/wasm" : "web/.generated/wasm")
 const target = "wasm32-unknown-unknown"
 const version = "0.2.130"
 export const glueBridge = "window.wasm_bindgen = wasm_bindgen;"
@@ -15,10 +16,21 @@ export async function buildWasm() {
   if (installed !== `wasm-bindgen ${version}`) {
     throw Error(`需要 wasm-bindgen-cli ${version}，当前为 ${installed}`)
   }
-  const dir = resolve(root, process.env.CARGO_TARGET_DIR || "target")
+  const dir = resolve(root, trial ? "target/peaks-ui/cargo" : process.env.CARGO_TARGET_DIR || "target")
   execFileSync(
     "cargo",
-    ["build", "--locked", "--release", "--target", target, "--target-dir", dir, "-p", "plate-wasm"],
+    [
+      "build",
+      "--locked",
+      "--release",
+      "--target",
+      target,
+      "--target-dir",
+      dir,
+      "-p",
+      "plate-wasm",
+      ...(trial ? ["--features", "peaks-lab"] : []),
+    ],
     { cwd: root, stdio: "inherit" },
   )
   await mkdir(wasmDir, { recursive: true })

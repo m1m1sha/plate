@@ -1,8 +1,18 @@
+import { policy } from "./scan.ts"
+import { digestPhoto, observations } from "./observation-review.ts"
+import { selectedCamera } from "./camera-panel.ts"
+import type { CameraProfile } from "./camera.ts"
 import type { Point, Segment, Path } from "./geometry.ts"
 
 type Layer = "outer" | "inner"
 type Status = "pending" | "running" | "cancelled" | "unknown" | "none" | "medium" | "high" | "failed"
-type Settings = { mode: string; manual: boolean; focal: string; thickness: string }
+type Settings = {
+  profile?: CameraProfile | null
+  mode: string
+  manual: boolean
+  focal: string
+  thickness: string
+}
 interface Snapshot {
   auto: Record<Layer, Segment[]> & { modified?: boolean; sizeMm?: Point | null }
   segments: Record<Layer, Path[]>
@@ -83,8 +93,12 @@ type Tags = HTMLElementTagNameMap & {
 type Control = HTMLInputElement | HTMLButtonElement | HTMLSelectElement
 interface Dependencies {
   wb: BatchCanvas
+  baseProjection: () => number[][] | null
   clearWorkbench: () => void
-  analyzePhotoFile: (file: File, options?: { keepBatch: boolean }) => Promise<{ result: Calibration } | void>
+  analyzePhotoFile: (
+    file: File,
+    options?: { keepBatch: boolean; profile?: CameraProfile | null },
+  ) => Promise<{ result: Calibration } | void>
   wbSync: () => void
   wbFit: (reset: boolean) => void
   wbRender: () => void
@@ -139,21 +153,15 @@ export const createPlateReview = (function () {
   }
 
   // 按文件内容与实物尺度隔离，不保存原片、缩略图或可识别文件名。
-  const hashes = new WeakMap<File, Promise<string | null>>(),
-    session = new Map<string, Saved>()
+  const session = new Map<string, Saved>()
   const localEdits = new WeakMap<File, Saved>()
   async function keyOf(file: File, settings: Settings) {
-    if (!hashes.has(file))
-      hashes.set(
-        file,
-        (async () => {
-          if (!globalThis.crypto?.subtle || file.size > 80 * 1024 * 1024) return null
-          const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer())
-          return Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("")
-        })().catch(() => null),
-      )
-    const hash = await hashes.get(file)
-    return hash ? JSON.stringify([1, hash, settings.mode]) : null
+    const hash = await digestPhoto(file)
+    return hash
+      ? JSON.stringify(
+          settings.profile ? [1, hash, settings.mode, settings.profile] : [1, hash, settings.mode],
+        )
+      : null
   }
   // 只有事务提交才算真正落盘；存储受限时保留会话内副本。
   async function access(key: string, record?: Saved): Promise<Saved | undefined> {
@@ -202,7 +210,11 @@ export const createPlateReview = (function () {
       !Array.isArray(data.snapshot.active)
     )
       return null
-    if (data.settings.mode !== options.mode) return null
+    if (
+      data.settings.mode !== options.mode ||
+      JSON.stringify(data.settings.profile ?? null) !== JSON.stringify(options.profile ?? null)
+    )
+      return null
     const { auto, segments, crop, theta, active, activeLayer, layers } = data.snapshot
     return structuredClone({
       settings: data.settings,
@@ -214,6 +226,7 @@ export const createPlateReview = (function () {
   return function ({
     wb,
     clearWorkbench,
+    baseProjection,
     analyzePhotoFile,
     wbSync,
     wbFit,
@@ -253,12 +266,23 @@ export const createPlateReview = (function () {
       saving = false,
       restoring = false,
       revision = 0
+    // 独立于提示文案：保存失败、忙碌提示不能覆盖实际的未保存状态。
+    let dirtyCanvas = false
+    let savedViewport = ""
+    const viewportKey = () => JSON.stringify([wb.crop, wb.theta])
     function message(status: string, text: string) {
       saveState.dataset.status = status
       saveState.textContent = text
     }
     function frame() {
-      return JSON.stringify([wb.imgW, wb.imgH, wb.res?.printScale?.factor || 1, wb.H, wb.cam, wb.dist])
+      return JSON.stringify([
+        wb.imgW,
+        wb.imgH,
+        wb.res?.printScale?.factor || 1,
+        baseProjection(),
+        wb.cam,
+        wb.dist,
+      ])
     }
     function geometry(): Snapshot {
       return structuredClone({
@@ -275,7 +299,9 @@ export const createPlateReview = (function () {
       if (wb.sourceCanvas === activeCanvas) return false
       activeFile = wb.sourceFile
       activeCanvas = wb.sourceCanvas
-      applied = settings()
+      dirtyCanvas = false
+      savedViewport = viewportKey()
+      applied = { ...settings(), profile: wb.res?.cameraProfile ?? null }
       revision++
       message("idle", "")
       return true
@@ -295,6 +321,8 @@ export const createPlateReview = (function () {
         wb.theta = data.snapshot.theta
         wbSetTool(wb.active.length ? wb.activeLayer : "browse")
         wbSync()
+        dirtyCanvas = false
+        savedViewport = viewportKey()
         message("restored", "已恢复保存的编辑")
         return true
       } finally {
@@ -319,7 +347,8 @@ export const createPlateReview = (function () {
       }
       const file = wb.sourceFile,
         canvas = wb.sourceCanvas,
-        serial = revision
+        serial = revision,
+        viewport = viewportKey()
       const record = { settings: structuredClone(applied), frame: frame(), snapshot: geometry() }
       const row = current?.file === file ? current : null
       saving = true
@@ -331,13 +360,19 @@ export const createPlateReview = (function () {
         else localEdits.set(file, record)
         if (!key) throw new Error("无法使用文件摘要")
         await access(key, record)
-        if (serial !== revision || canvas !== wb.sourceCanvas) return
+        if (serial !== revision || canvas !== wb.sourceCanvas || viewport !== viewportKey()) {
+          if (canvas === wb.sourceCanvas) message("dirty", "保存时图片已变化，请重新保存")
+          return
+        }
+        dirtyCanvas = false
+        savedViewport = viewportKey()
         message("saved", "已保存到本机浏览器")
         if (row) {
           row.saved = true
           row.edited = true
           draw()
         }
+        return true
       } catch (_) {
         if (serial === revision && canvas === wb.sourceCanvas)
           message("session", "仅保存在当前页面，关闭前请导出")
@@ -349,21 +384,35 @@ export const createPlateReview = (function () {
     saveBtn?.addEventListener("click", persist)
     // 先读取已保存的相机参数再定标。主入口通过此方法导入单图；直接调用分析 API 仍可恢复相同投影的编辑。
     async function openSingle(file: File) {
-      const pending = start([]),
-        token = generation,
-        options = settings()
-      await pending
-      const stored = await lookup(file, options)
-      if (token !== generation) return
-      if (stored && scaleMode() === stored.settings.mode) {
-        state.focalManual = stored.settings.manual
-        el("focalPx").value = stored.settings.focal
-        el("thicknessMm").value = stored.settings.thickness
+      const release = policy?.hold()
+      try {
+        const pending = start([]),
+          token = generation,
+          options = settings()
+        if (release) {
+          root.addEventListener("plate-reset", release, { once: true })
+          root.addEventListener("plate-cancel", release, { once: true })
+        }
+        await pending
+        if (token !== generation) return
+        const stored = await lookup(file, options)
+        if (token !== generation) return
+        if (stored && scaleMode() === stored.settings.mode) {
+          state.focalManual = stored.settings.manual
+          el("focalPx").value = stored.settings.focal
+          el("thicknessMm").value = stored.settings.thickness
+        }
+        const previous = wb.sourceCanvas
+        await analyzePhotoFile(file)
+        if (token !== generation || wb.sourceFile !== file || previous === wb.sourceCanvas) return
+        if (wb.sourceCanvas !== activeCanvas) await restoreSingle(file)
+      } finally {
+        if (release) {
+          root.removeEventListener("plate-reset", release)
+          root.removeEventListener("plate-cancel", release)
+          release()
+        }
       }
-      const previous = wb.sourceCanvas
-      await analyzePhotoFile(file)
-      if (token !== generation || wb.sourceFile !== file || previous === wb.sourceCanvas) return
-      if (wb.sourceCanvas !== activeCanvas) await restoreSingle(file)
     }
     async function restoreSingle(file: File) {
       if (rows.length || running || wb.sourceFile !== file || !wb.H) return
@@ -402,6 +451,7 @@ export const createPlateReview = (function () {
     }
     for (const [key, text] of Object.entries(choices)) filter.add(new Option(text, key))
     const cancelButton = button("取消批次", cancel)
+    cancelButton.id = "batchCancelActive"
     const model = window.PlateSampleGroups
     let groups = model.create(),
       appendGroup: number | null = null
@@ -420,10 +470,19 @@ export const createPlateReview = (function () {
     groupFilter.addEventListener("change", () => changePage(0))
     const actions: Record<string, HTMLButtonElement> = {}
     function apply(op: string, ids: Set<number>) {
-      if (running) return
-      root.dispatchEvent(new Event("plate-regroup"))
+      if (running || saving) return
       if (op !== "create" && op !== "merge" && op !== "split" && op !== "exclude" && op !== "primary") return
+      const before = rows.map(({ group, primary, excluded }) => ({ group, primary, excluded }))
       groups.change(rows, ids, op)
+      const affected = new Set<number>()
+      rows.forEach(({ group, primary, excluded }, i) => {
+        const prev = before[i]
+        if (prev.group !== group || prev.primary !== primary || prev.excluded !== excluded) {
+          affected.add(prev.group)
+          affected.add(group)
+        }
+      })
+      if (affected.size) root.dispatchEvent(new CustomEvent("plate-regroup", { detail: [...affected] }))
       selected.clear()
       groupFilter.value = ""
       draw()
@@ -450,8 +509,8 @@ export const createPlateReview = (function () {
       const ids = new Set(members.map((r) => r.group))
       tally.textContent = `${new Set(rows.map((r) => r.group)).size} 个样板组 · 已选 ${members.length} 张（跨页）`
       for (const b of Object.values(actions)) b.disabled = running || !members.length
-      closeSelected.disabled = running || !members.length
-      closeAll.disabled = running
+      closeSelected.disabled = !members.length
+      closeAll.disabled = false
       actions.merge.disabled = running || ids.size < 2
       actions.merge.title = "合并选中照片所属的整组，沿用最早导入的选中照片所属组"
     }
@@ -515,20 +574,140 @@ export const createPlateReview = (function () {
     closeSelected.id = "batchCloseSelected"
     const closeAll = button("全部关闭", () => closeRows(new Set(rows.map((r) => r.index))))
     closeAll.id = "batchCloseAll"
-    el("wbCloseBtn").onclick = () => closeRows(new Set([current?.index ?? 0]))
-    function closeRows(ids: Set<number>) {
-      if (running || saving || window.PlateStudio.busy() || !ids.size) return
-      const remove = rows.filter((r) => ids.has(r.index))
-      if (rows.length && !remove.length) return
-      if (
-        !window.confirm(
-          `关闭 ${remove.length || 1} 张图片？未保存的编辑会丢失，融合方案需重新核对。不会删除原片或本机已保存的编辑。`,
-        )
-      )
+    const dialog = el("wbCloseDialog") as HTMLDialogElement
+    const dismiss = el("wbCloseCancel") as HTMLButtonElement
+    const discard = el("wbCloseDiscard") as HTMLButtonElement
+    const saveClose = el("wbCloseSave") as HTMLButtonElement
+    const notice = node("p", "br-status")
+    notice.setAttribute("role", "status")
+    function feedback(text: string) {
+      notice.textContent = text
+      if (!work.hidden) saveState.textContent = text
+      if (dialog.open) el("wbCloseError").textContent = text
+    }
+    let waitingClose = false
+    dialog.addEventListener("keydown", (event) => event.stopPropagation())
+    dialog.addEventListener("close", () => {
+      if (!dialog.open) discard.onclick = saveClose.onclick = null
+    })
+    dialog.addEventListener("cancel", (event) => {
+      if (saving) event.preventDefault()
+    })
+    dismiss.onclick = () => dialog.close()
+    el("wbCloseBtn").onclick = () => {
+      const displayed = rows.find((r) => r.file === wb.sourceFile)
+      if (rows.length && !displayed) {
+        feedback("当前图片已切换，请从列表选择要关闭的图片。")
         return
+      }
+      closeRows(new Set([displayed?.index ?? 0]))
+    }
+    async function closeRows(ids: Set<number>) {
+      if (!ids.size) {
+        feedback("请先勾选图片")
+        return
+      }
+      if (saving || waitingClose || window.PlateStudio.busy()) {
+        feedback(
+          saving
+            ? "保存中，请完成后关闭"
+            : waitingClose
+              ? "正在结束批次…"
+              : "请等待当前项目任务完成，或停止融合分析后再关闭。",
+        )
+        return
+      }
+      const token = generation,
+        target = rows.filter((r) => ids.has(r.index))
+      if (rows.length && !target.length) {
+        feedback("图片已移除，请重新选择")
+        return
+      }
+      if (running) {
+        waitingClose = true
+        try {
+          cancel()
+          feedback("正在停止批次，当前图片处理完毕后关闭指定项。")
+          await chain
+        } finally {
+          waitingClose = false
+        }
+        if (generation !== token || target.some((r) => !rows.includes(r))) {
+          feedback("批次已切换，未关闭其他图片。")
+          return
+        }
+      }
+      notice.textContent = ""
+      const file = wb.sourceFile,
+        canvas = wb.sourceCanvas
+      const isCurrent = !rows.length || (!!current && target.includes(current))
+      const dirty = target.filter((r) => r.edited && !r.saved)
+      const dirtyCurrent =
+        isCurrent &&
+        !!file &&
+        (wb.active.length > 0 ||
+          dirtyCanvas ||
+          savedViewport !== viewportKey() ||
+          (!!current && dirty.includes(current)))
+      const valid = () =>
+        token === generation &&
+        canvas === wb.sourceCanvas &&
+        file === wb.sourceFile &&
+        !running &&
+        !saving &&
+        !window.PlateStudio.busy() &&
+        target.every((r) => rows.includes(r))
+      function finish() {
+        if (!valid()) {
+          feedback("当前图片或任务状态已变化，请取消后重新选择。")
+          return
+        }
+        if (dialog.open) dialog.close()
+        discard.onclick = saveClose.onclick = null
+        removeRows(target)
+      }
+      if (!dirty.length && !dirtyCurrent) {
+        finish()
+        return
+      }
+      el("wbCloseTitle").textContent = `关闭 ${target.length || 1} 张图片？`
+      const others = dirty.some((r) => r !== current)
+      const names = target.length ? target.map((r) => r.file.name) : [file?.name ?? ""]
+      el("wbCloseText").textContent =
+        names.slice(0, 3).join("、") +
+        (names.length > 3 ? "…" : "") +
+        "\n未保存的修改会丢失，原片及已保存的编辑不会删除。" +
+        (others ? "如需保留多张编辑，请取消后保存项目。" : "")
+      el("wbCloseError").textContent = ""
+      saveClose.hidden = others || !dirtyCurrent || !wb.H
+      discard.onclick = finish
+      saveClose.onclick = async () => {
+        if (!valid()) {
+          feedback("当前任务已变化，请取消后重试。")
+          return
+        }
+        dismiss.disabled = discard.disabled = saveClose.disabled = true
+        el("wbCloseError").textContent = "正在保存…"
+        try {
+          if (await persist()) finish()
+          else feedback(saveState.textContent || "保存未完成，图片已保留。")
+        } catch {
+          feedback("保存失败，图片已保留。请取消并导出项目。")
+        } finally {
+          dismiss.disabled = discard.disabled = saveClose.disabled = false
+        }
+      }
+      if (!dialog.open) dialog.showModal()
+      dismiss.focus()
+    }
+    function removeRows(remove: BatchRow[]) {
+      for (const row of remove) PlateAlign.dropCache(row.file)
+      const ids = new Set(remove.map((r) => r.index))
       const drop = !current || remove.includes(current),
         at = current?.index ?? 0
       if (drop) {
+        dirtyCanvas = false
+        savedViewport = ""
         clearTimeout(timer)
         revision++
         activeFile = activeCanvas = applied = current = null
@@ -560,7 +739,9 @@ export const createPlateReview = (function () {
       if (drop) run([next], false)
       else draw()
     }
-    tools.append(groupFilter, tally, ...Object.values(actions), closeSelected, closeAll, input)
+    const saveBatch = button("保存项目（含原片）", () => el("projectSave").click())
+    saveBatch.id = "batchSaveProject"
+    tools.append(groupFilter, tally, ...Object.values(actions), saveBatch, closeSelected, closeAll, input)
     const help = node(
       "p",
       "br-status",
@@ -577,7 +758,7 @@ export const createPlateReview = (function () {
     foot.append(prev, position, next)
     const guide = node("details", "br-help")
     guide.append(node("summary", "", "分组说明"), help)
-    root.replaceChildren(header, tools, guide, progress, grid, foot)
+    root.replaceChildren(header, notice, tools, guide, progress, grid, foot)
     root.hidden = true
     filter.addEventListener("change", () => changePage(0))
     function changePage(index: number) {
@@ -613,6 +794,7 @@ export const createPlateReview = (function () {
       figure.append(box, node("figcaption", "", label))
       return figure
     }
+    let duplicateOf = new Map<number, number>()
     function card(r: BatchRow, leader: BatchRow | undefined, candidates: number[]) {
       const article = node("article", "batch-review-item")
       article.dataset.risk = r.state
@@ -622,6 +804,11 @@ export const createPlateReview = (function () {
         name = node("strong", "br-name", `${r.index + 1}. ${r.file.name}`)
       name.title = r.file.name
       title.append(name)
+      const twin = duplicateOf.get(r.index)
+      if (twin !== undefined) {
+        article.dataset.duplicateOf = String(twin)
+        title.append(node("badge", "", `重复原片 #${twin + 1}`))
+      }
       if (r.saved || r.edited) title.append(node("badge", "", r.saved ? "已保存" : "已修改"))
       const pair = node("div", "br-pair")
       pair.append(
@@ -664,7 +851,7 @@ export const createPlateReview = (function () {
         check = node("input", "br-select")
       check.type = "checkbox"
       check.checked = selected.has(r.index)
-      check.disabled = running
+      check.disabled = false
       check.setAttribute("aria-label", "选择照片 " + (r.index + 1))
       check.addEventListener("change", () => {
         if (check.checked) selected.add(r.index)
@@ -689,7 +876,7 @@ export const createPlateReview = (function () {
       }
       const close = button("关闭", () => closeRows(new Set([r.index])), "ghost")
       close.dataset.action = "close"
-      close.disabled = running
+      close.disabled = false
       close.setAttribute("aria-label", "关闭：" + r.file.name)
       title.append(close)
       article.append(title, pair, reason, bottom, ops)
@@ -771,6 +958,7 @@ export const createPlateReview = (function () {
           r.group,
           r.primary,
           r.excluded,
+          duplicateOf.get(r.index),
           r.snapshot,
           leader,
           leader?.snapshot,
@@ -793,6 +981,8 @@ export const createPlateReview = (function () {
       if (!visible.length) grid.append(node("p", "", "当前筛选下没有图片。"))
     }
     function draw() {
+      const evidence = observations(rows)
+      duplicateOf = evidence.duplicates
       const done = rows.filter((r) => !["pending", "running", "cancelled"].includes(r.state)).length
       const chosen = groupFilter.value
       const names = new Map<number, number>(),
@@ -823,9 +1013,11 @@ export const createPlateReview = (function () {
       const visible = filtered.slice(page * PAGE, (page + 1) * PAGE)
       const stage = running ? (stop ? "本张完成后停止" : "处理中") : stop ? "已停止" : "已完成"
       status.textContent = `${stage} ${done}/${rows.length}` + (loading ? ` · ${loading.file.name}` : "")
+      if (!running && rows.length > 1) status.textContent += " · " + evidence.text
       progress.hidden = !running
       progress.max = rows.length || 1
       progress.value = done
+      saveBatch.hidden = running || !rows.length || !work.hidden
       cancelButton.hidden = !running
       cancelButton.disabled = stop
       const bar = el("wbBatchBar")
@@ -894,6 +1086,7 @@ export const createPlateReview = (function () {
     function settings() {
       return {
         mode: scaleMode(),
+        profile: selectedCamera(),
         manual: state.focalManual,
         focal: el("focalPx").value,
         thickness: el("thicknessMm").value,
@@ -922,6 +1115,7 @@ export const createPlateReview = (function () {
         return
       }
       revision++
+      dirtyCanvas = true
       message("dirty", "编辑尚未保存")
       if (!current || current.file !== wb.sourceFile) return
       root.dispatchEvent(new CustomEvent("plate-revised", { detail: current.group }))
@@ -944,6 +1138,10 @@ export const createPlateReview = (function () {
       if (current && current.file === wb.sourceFile) finishDraft()
       clearTimeout(timer)
       if (current && current.file === wb.sourceFile && wb.H) {
+        if (dirtyCanvas || savedViewport !== viewportKey()) {
+          current.edited = true
+          current.saved = false
+        }
         snapshot(current)
         try {
           capture(current)
@@ -956,6 +1154,24 @@ export const createPlateReview = (function () {
     async function load(r: BatchRow, token: number) {
       current = null
       loading = r
+      const previous = { state: r.state, assessment: r.assessment, fp: r.fp, reason: r.reason }
+      function interrupted() {
+        if (generation !== token) return true
+        if (!stop) return false
+        Object.assign(r, previous)
+        if (r.state === "pending") r.state = "cancelled"
+        current = rows.find((row) => row.file === wb.sourceFile && !!wb.H) ?? null
+        if (!current) clearWorkbench()
+        else {
+          setScaleMode(current.settings.mode)
+          state.focalManual = current.settings.manual
+          el("focalPx").value = current.settings.focal
+          el("thicknessMm").value = current.settings.thickness
+          el("photoRow").hidden = true
+          el("photoFeedback").textContent = "已取消批次，保留上一张已完成的图片。"
+        }
+        return true
+      }
       r.state = "running"
       r.assessment = null
       r.fp = null
@@ -964,15 +1180,17 @@ export const createPlateReview = (function () {
       // analyzePhotoFile 在校验失败时可能正常返回，必须同时核对结果和本次源图。
       const oldCanvas = wb.sourceCanvas
       try {
+        await digestPhoto(r.file)
+        if (interrupted()) return
         const stored = r.snapshot || r.fromProject ? null : await lookup(r.file, r.settings)
-        if (generation !== token) return
+        if (interrupted()) return
         if (stored) r.settings = stored.settings
         setScaleMode(r.settings.mode)
         state.focalManual = r.settings.manual
         el("focalPx").value = r.settings.focal
         el("thicknessMm").value = r.settings.thickness
-        const out = await analyzePhotoFile(r.file, { keepBatch: true })
-        if (generation !== token) return
+        const out = await analyzePhotoFile(r.file, { keepBatch: true, profile: r.settings.profile ?? null })
+        if (interrupted()) return
         const res = out?.result
         if (
           !res?.ok ||
@@ -1018,24 +1236,8 @@ export const createPlateReview = (function () {
         r.assessment = null
         r.fp = null
         groups.normalize(rows)
-        work.hidden = true
-        document.body.classList.remove("has-workbench")
-        Object.assign(wb, {
-          H: null,
-          nominalView: null,
-          sourceFile: null,
-          sourceCanvas: null,
-          res: null,
-          lastSummary: null,
-          lastSummaryArgs: null,
-          auto: { outer: [], inner: [], sizeMm: null },
-          segments: { outer: [], inner: [] },
-          active: [],
-          selection: null,
-          history: [],
-          future: [],
-        })
-        for (const id of ["resultCard", "photoRow"]) if (el(id)) el(id).hidden = true
+        activeCanvas = activeFile = applied = null
+        clearWorkbench()
         // 失败项只尝试从它自己的文件生成小图，不读上一张画布。
         if (!r.original && r.file.size <= 80 * 1024 * 1024) {
           let image
@@ -1058,15 +1260,31 @@ export const createPlateReview = (function () {
     function lock(value: boolean) {
       // 保持工作台内的取消按钮可用，仅锁定画布及编辑工具。
       el("advancedSection").inert = value
-      for (const id of ["printMode", "printedSpan"]) if (el(id)) (el(id) as Control).disabled = value
-      for (const child of work.children) if (child.id !== "wbBatchBar") (child as HTMLElement).inert = value
+      for (const id of ["printMode", "printedSpan", "printedSpanY"])
+        if (el(id)) (el(id) as Control).disabled = value
+      for (const child of work.children) {
+        if (child.id === "wbBatchBar") continue
+        if (child.contains(el("wbCloseBtn"))) {
+          for (const item of child.querySelectorAll<HTMLElement>(
+            "button:not(#wbCloseBtn), input, select, details",
+          ))
+            item.inert = value
+        } else (child as HTMLElement).inert = value
+      }
     }
     function run(list: BatchRow[], focus: boolean) {
       const token = generation
       running = true
       stop = false
       lock(true)
-      draw()
+      try {
+        draw()
+      } catch (err) {
+        running = false
+        lock(false)
+        throw err
+      }
+      const done = policy?.hold()
       chain = chain
         .then(async () => {
           try {
@@ -1081,19 +1299,35 @@ export const createPlateReview = (function () {
               running = false
               lock(false)
               loading = null
+              if (focus && current && !stop && current === list[0]) {
+                const id = current.group
+                root.dispatchEvent(new CustomEvent("plate-selected", { detail: current.index }))
+                root.dispatchEvent(
+                  new CustomEvent("plate-retried", {
+                    detail: rows.filter((r) => r.group === id && !r.excluded),
+                  }),
+                )
+              }
               draw()
               if (focus && current) work.scrollIntoView({ block: "start" })
             }
           }
         })
         .catch((err) => {
-          if (generation === token) status.textContent = "批次异常：" + err.message
+          if (generation === token) {
+            running = false
+            lock(false)
+            loading = null
+            status.textContent = "批次异常：" + err.message
+          }
         })
+      if (done) chain = chain.finally(done)
       return chain
     }
     function openRow(r: BatchRow) {
       if (running || saving || !rows.includes(r)) return
       if (current === r && wb.sourceFile === r.file) {
+        root.dispatchEvent(new CustomEvent("plate-selected", { detail: r.index }))
         work.scrollIntoView({ block: "start" })
         return
       }
@@ -1103,12 +1337,15 @@ export const createPlateReview = (function () {
     function cancel() {
       if (running) {
         stop = true
+        root.dispatchEvent(new Event("plate-cancel"))
         draw()
       }
     }
     function start(files: FileList | File[]) {
       root.dispatchEvent(new Event("plate-reset"))
       visibleCards.clear()
+      notice.textContent = ""
+      if (dialog.open) dialog.close()
       generation++
       clearTimeout(timer)
       activeFile = null
@@ -1158,7 +1395,7 @@ export const createPlateReview = (function () {
       if (!rows.length) throw Error("请先导入照片")
       return rows
     }
-    async function importRows(entries: BatchRow[], index: number) {
+    async function importRows(entries: BatchRow[], index: number, onInstall?: () => void) {
       if (running || saving) throw Error("当前批次尚未结束")
       if (!entries.length) throw Error("空项目")
       const next: BatchRow[] = entries.map((r, i) => ({
@@ -1175,17 +1412,22 @@ export const createPlateReview = (function () {
         fromProject: true,
         state: "pending",
       }))
-      await start([])
+      const reset = start([]),
+        token = generation
+      await reset
+      if (token !== generation) throw new DOMException("批次已切换", "AbortError")
       rows = next
+      onInstall?.()
       root.hidden = false
       groups = model.create(Math.max(...rows.map((r) => r.group)))
       const focus = rows[index] || rows[0]
       const primaries = rows.filter((r) => r.primary)
       await run([...rows.filter((r) => r !== focus), focus], false)
+      if (token !== generation || rows !== next) throw new DOMException("批次已切换", "AbortError")
       for (const r of rows) r.primary = primaries.includes(r)
       groups.normalize(rows)
       draw()
-      return rows
+      return { restored: rows, stopped: stop || rows.some((r) => r.state === "cancelled") }
     }
     return {
       start,
@@ -1197,6 +1439,8 @@ export const createPlateReview = (function () {
       openSingle,
       projectRows,
       importRows,
+      hasRows: () => rows.length > 0,
+      hasProjectRows: () => rows.some((r) => r.fromProject),
       activeIndex: () => current?.index ?? 0,
       busy: () => running || saving,
     }

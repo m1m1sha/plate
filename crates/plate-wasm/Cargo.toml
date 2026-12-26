@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+peaks-lab = []
+rectify-lab = ["peaks-lab"]
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

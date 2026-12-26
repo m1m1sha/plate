@@ -340,7 +340,10 @@ pub fn self_calibrate_multitarget(
             codes::D08_PERSPECTIVE,
             Severity::Blocking,
             "标定纸数量不足，无法进行畸变自标定",
-            "请使用 S4 四角 4 靶（或至少 2 张标定纸）并把整套标定纸拍进同一张图",
+            format!(
+                "当前畸变自标定至少需要 {} 张不同标定纸，请让整套标定纸同时入镜",
+                opts.min_sheets
+            ),
             format!(
                 "layout={} sheets={} min_sheets={}",
                 layout.layout_id,
@@ -926,5 +929,12 @@ mod tests {
             .collect();
         let err = self_calibrate_multitarget(&dets, &cam, &test_opts()).unwrap_err();
         assert_eq!(err.code, codes::D08_PERSPECTIVE);
+        assert!(err.retry_hint.contains("至少需要 4 张"));
+        let opts = SelfCalOptions {
+            min_sheets: 2,
+            ..test_opts()
+        };
+        let err = self_calibrate_multitarget(&dets, &cam, &opts).unwrap_err();
+        assert!(err.retry_hint.contains("至少需要 2 张"));
     }
 }

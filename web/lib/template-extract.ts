@@ -1,5 +1,9 @@
 /* 标靶基准摊平 + 模板外框/内线自动提取（纯前端，无第三方依赖；几何来自核心 WASM）
  * 支持：整纸屏蔽标靶、模板主方向估计与旋正、文字/碎片过滤、跨越标靶纸断口、点击点选模板 */
+import type { Peak, PeakFinder } from "./peak-types.ts"
+import { beginPhase, endPhase } from "./timing.ts"
+import { directionBins, peakRange, voteDirection } from "./stroke-votes.ts"
+import { strokeCandidates } from "./stroke-candidates.ts"
 export const PlateTemplateExtract = (function () {
   "use strict"
   type Point = [number, number]
@@ -7,7 +11,8 @@ export const PlateTemplateExtract = (function () {
   type Polygon = Point[]
   type Bounds = { minX: number; minY: number; maxX: number; maxY: number }
   type Matrix = number[][]
-  type CanvasSource = HTMLCanvasElement | OffscreenCanvas
+  type CanvasSource =
+    HTMLCanvasElement | OffscreenCanvas | { width: number; height: number; rgba: Uint8ClampedArray }
   type Camera = { fx: number; fy: number; cx: number; cy: number }
   type Distortion = { k1?: number; k2?: number; p1?: number; p2?: number }
   interface Projection {
@@ -17,7 +22,7 @@ export const PlateTemplateExtract = (function () {
     dist?: Distortion | null
   }
   interface TemplateView extends Projection {
-    res?: { markers?: { corners_px: Point[] }[]; printScale?: { factor?: number } }
+    res?: { markers?: { corners_px: Point[] }[]; printScale?: { factor?: number; factorY?: number } }
     auto?: { outer: Segment[] }
     sheets?: Polygon[]
     imagePlaneBounds?: Bounds | null
@@ -80,6 +85,7 @@ export const PlateTemplateExtract = (function () {
   }
   type TemplateCache = { H: Matrix; poly: Polygon; fine: Masked; result: TemplateResult; raw: Segment[] }
   function pixels(src: CanvasSource) {
+    if ("rgba" in src) return src.rgba
     const ctx = src.getContext("2d", { willReadFrequently: true })
     if (!ctx) throw Error("无法读取摊平图像")
     return ctx.getImageData(0, 0, src.width, src.height).data
@@ -107,6 +113,7 @@ export const PlateTemplateExtract = (function () {
 
   // 按与 WebGL 相同的 H + 前向 Brown–Conrady 采样源图，得到毫米坐标对齐的正视灰度图
   function rectify(opts: RasterOptions): Raster {
+    const timing = beginPhase()
     var src = opts.sourceCanvas,
       H = opts.H,
       cam = opts.cam,
@@ -180,6 +187,7 @@ export const PlateTemplateExtract = (function () {
         gray[j * w + i] = (0.299 * r + 0.587 * g + 0.114 * b) | 0
       }
     }
+    endPhase("rectify", timing)
     return { tint, valid, gray: gray, w: w, h: h, mmPerPx: mmPerPx, origin: [bounds.minX, bounds.minY] }
   }
   function integral(gray: Uint8Array, w: number, h: number) {
@@ -1096,44 +1104,30 @@ export const PlateTemplateExtract = (function () {
     return out.sort((a, b) => b.score - a.score)
   }
   // Symmetric dark ridge response: prefer the stroke centre over either edge.
-  function strokes(r: Masked, poly: Polygon): Segment[] {
-    const { gray: g, w, h, skip } = r,
+  function strokes(r: Masked, poly: Polygon, find?: PeakFinder): Segment[] {
+    const { gray: g, w, h } = r,
       border = edges(poly)
-    const [x0, y0, x1, y1] = bbox(poly),
-      pts = []
+    const [x0, y0, x1, y1] = bbox(poly)
     const margin = Math.max(5, Math.min(x1 - x0, y1 - y0) * 0.012)
-    const map = new Uint8Array(w * h)
-    for (let y = Math.max(7, Math.floor(y0)); y < Math.min(h - 7, y1); y++) {
-      for (let x = Math.max(7, Math.floor(x0)); x < Math.min(w - 7, x1); x++) {
-        const k = y * w + x
-        if (skip[k] || !inside([x, y], poly)) continue
-        let score = 0
-        for (const d of [1, w, w + 1, w - 1])
-          for (const a of [2, 4, 6]) {
-            score = Math.max(score, Math.min(g[k - a * d], g[k + a * d]) - g[k])
-          }
-        if (score < 10 || border.some((e) => distance([x, y], e) < margin)) continue
-        const a = g[k + 2] + g[k - 2] - 2 * g[k],
-          b = g[k + 2 * w] + g[k - 2 * w] - 2 * g[k],
-          z = (g[k + 2 * w + 2] + g[k - 2 * w - 2] - g[k - 2 * w + 2] - g[k + 2 * w - 2]) / 2
-        pts.push([x, y, (Math.atan2(z, a - b) * 90) / Math.PI])
-        map[k] = score
-      }
-    }
+    const { pts, map } = strokeCandidates(r, poly, margin)
     if (!pts.length || pts.length > 100000) return []
     const diag = Math.ceil(Math.hypot(w, h)),
       hist = new Uint16Array(diag * 2 + 2)
     const min = Math.max(26, Math.max(x1 - x0, y1 - y0) * 0.064)
-    const peaks = []
-    for (let i = 0; i < 180; i++) {
-      const c = Math.cos((i * Math.PI) / 180),
-        s = Math.sin((i * Math.PI) / 180)
-      hist.fill(0)
-      for (const [x, y, o] of pts)
-        if (Math.abs(((i - o + 270) % 180) - 90) < 30) hist[Math.round(c * x + s * y) + diag]++
-      for (let j = 1; j < hist.length - 1; j++) {
-        if (hist[j] < min * 0.48 || hist[j] < hist[j - 1] || hist[j] <= hist[j + 1]) continue
-        peaks.push({ c, s, d: j - diag, n: hist[j] })
+    const peaks: Peak[] = []
+    const provided = find?.(pts, diag, min)
+    if (provided) peaks.push(...provided)
+    else {
+      const bins = directionBins(pts)
+      for (let i = 0; i < 180; i++) {
+        const c = Math.cos((i * Math.PI) / 180),
+          s = Math.sin((i * Math.PI) / 180)
+        hist.fill(0)
+        voteDirection(bins, i, c, s, diag, hist)
+        for (let j = 1; j < hist.length - 1; j++) {
+          if (hist[j] < min * 0.48 || hist[j] < hist[j - 1] || hist[j] <= hist[j + 1]) continue
+          peaks.push({ c, s, d: j - diag, n: hist[j] })
+        }
       }
     }
     const found: { e: Segment; score: number }[] = []
@@ -1165,7 +1159,8 @@ export const PlateTemplateExtract = (function () {
         start = null
         clean = count = contrast = 0
       }
-      for (let t = -diag; t <= diag; t++) {
+      const [firstStep, lastStep] = peakRange(w, h, diag, c, s, d)
+      for (let t = firstStep; t <= lastStep; t++) {
         const x = Math.round(d * c - s * t),
           y = Math.round(d * s + c * t)
         if (x < 3 || y < 3 || x >= w - 3 || y >= h - 3) continue
@@ -1381,7 +1376,11 @@ export const PlateTemplateExtract = (function () {
       }
     return accepted.filter((e) => contained(e, poly))
   }
-  function autoDetect(wb: TemplateView, opts: TemplateOptions = {}): TemplateResult | null {
+  function autoDetect(
+    wb: TemplateView,
+    opts: TemplateOptions = {},
+    find?: PeakFinder,
+  ): TemplateResult | null {
     if (!wb.H || !wb.sourceCanvas) return null
     const bounds = footprint(wb),
       sheets = wb.sheets || [],
@@ -1396,7 +1395,9 @@ export const PlateTemplateExtract = (function () {
     const previous = cache.get(wb.sourceCanvas)
     if (previous && previous.H === wb.H && click && inside(click, previous.poly))
       return structuredClone(previous.result)
+    const reading = beginPhase()
     const data = pixels(wb.sourceCanvas)
+    endPhase("readPixels", reading)
     const raster = (b: Bounds, mmPerPx: number, maxSide: number) =>
       rectify({ ...wb, data, bounds: b, mmPerPx, maxSide })
     const coarse = raster(bounds, 0.5, 1250)
@@ -1432,7 +1433,7 @@ export const PlateTemplateExtract = (function () {
     const poly = simple(fitted.poly) ? fitted.poly : initial
     const ring = poly.map((p) => mm(fine, p))
     if (click && !inside(click, ring)) return empty()
-    const raw = strokes(fine, poly)
+    const raw = strokes(fine, poly, find)
     const inner = finishLines(fine, poly, raw).map((e) => e.map((a) => mm(fine, a)) as Segment)
     const longest = edges(ring).sort((a, b) => len(...b) - len(...a))[0]
     const { u, v } = frame(longest)
@@ -1482,43 +1483,81 @@ export const PlateTemplateExtract = (function () {
   // 固定检测栅格在版式坐标中，打印比例只变换物理量，不改变图像采样、候选或点击缓存。
   function physicalAuto(wb: TemplateView, opts: TemplateOptions = {}): TemplateResult | null {
     const v = wb.nominalView,
-      k = wb.res?.printScale?.factor || 1
-    if (!v || k === 1) return autoDetect(wb, opts)
+      k = wb.res?.printScale?.factor || 1,
+      ky = wb.res?.printScale?.factorY ?? k
+    if (!v || (k === 1 && ky === 1)) return autoDetect(wb, opts)
     const result = autoDetect(v, {
       ...opts,
-      clickPlane: opts.clickPlane?.map((x) => x / k) as Point | undefined,
+      clickPlane: opts.clickPlane?.map((x, i) => x / (i ? ky : k)) as Point | undefined,
     })
+    return scaledResult(result, k, ky)
+  }
+  function scaledResult(result: TemplateResult | null, k: number, ky: number): TemplateResult | null {
     if (!result) return null
-    const scale = ([x, y]: Point): Point => [x * k, y * k],
+    const scale = ([x, y]: Point): Point => [x * k, y * ky],
       lines = (list: Segment[]) => list.map((e) => e.map(scale) as Segment)
     return {
       ...result,
       outer: lines(result.outer),
       inner: lines(result.inner),
-      sizeMm: result.sizeMm ? scale(result.sizeMm) : null,
+      sizeMm:
+        k !== ky ? spans(result.outer.map((e) => scale(e[0]))) : result.sizeMm ? scale(result.sizeMm) : null,
       bounds:
         result.bounds &&
-        (Object.fromEntries(Object.entries(result.bounds).map(([a, b]) => [a, b * k])) as Bounds),
+        (Object.fromEntries(
+          Object.entries(result.bounds).map(([a, b]) => [a, b * (a.endsWith("Y") ? ky : k)]),
+        ) as Bounds),
     }
   }
   function physicalPick(wb: TemplateView, point: Point, tolerance = 6): Segment | null {
     const v = wb.nominalView,
-      k = wb.res?.printScale?.factor || 1
-    if (!v || k === 1) return pickLine(wb, point, tolerance)
-    const inv = ([x, y]: Point): Point => [x / k, y / k]
+      k = wb.res?.printScale?.factor || 1,
+      ky = wb.res?.printScale?.factorY ?? k
+    if (!v || (k === 1 && ky === 1)) return pickLine(wb, point, tolerance)
+    const inv = ([x, y]: Point): Point => [x / k, y / ky]
     const e = pickLine(
       { ...v, auto: { outer: wb.auto?.outer.map((edge) => edge.map(inv) as Segment) ?? [] } },
       inv(point),
       tolerance / k,
     )
-    return e ? (e.map((p) => p.map((x) => x * k) as Point) as Segment) : null
+    return e ? (e.map((p) => p.map((x, i) => x * (i ? ky : k)) as Point) as Segment) : null
+  }
+  function fromPixels(
+    input: Omit<Projection, "sourceCanvas"> & {
+      width: number
+      height: number
+      rgba: Uint8ClampedArray
+      res: TemplateView["res"]
+      sheets: Polygon[]
+      imagePlaneBounds: Bounds | null
+    },
+    find?: PeakFinder,
+  ) {
+    const { width, height, rgba, ...geometry } = input
+    if (rgba.byteLength !== width * height * 4) throw Error("无效模板像素缓冲")
+    const sourceCanvas = { width, height, rgba }
+    const result = autoDetect({ ...geometry, sourceCanvas }, {}, find)
+    const record = cache.get(sourceCanvas)
+    cache.delete(sourceCanvas)
+    return { result, record }
+  }
+  function restoreWorker(view: TemplateView, packet: ReturnType<typeof fromPixels>) {
+    const target = view.nominalView ?? view
+    if (packet.record) cache.set(target.sourceCanvas, { ...packet.record, H: target.H })
+    else cache.delete(target.sourceCanvas)
+    const k = view.res?.printScale?.factor ?? 1,
+      ky = view.res?.printScale?.factorY ?? k
+    return view.nominalView ? scaledResult(packet.result, k, ky) : packet.result
   }
   const PlateTemplateExtract = {
+    fromPixels,
+    restoreWorker,
     rectify,
     extract,
     autoDetect: physicalAuto,
     pickLine: physicalPick,
     markerPolysInPlane,
+    spans,
     boundsOf,
     detectOrientation,
   }

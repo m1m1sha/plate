@@ -1,3 +1,4 @@
+import { observationCache } from "./observation-cache.ts"
 import type { Features as Descriptor } from "./features.ts"
 import { describeAsync, matchAsync, featureStats } from "./feature-tasks.ts"
 // 未绘制标注的正射图逐张解码。只缓存描述子和边缘统计，不缓存原片。
@@ -90,13 +91,14 @@ export const PlateAlign = (function (root) {
     if (rows.some((r) => r.group !== rows[0].group) || rows.filter((r) => r.primary).length !== 1)
       throw Error("请使用同一组并指定唯一主图")
   }
-  const cache = new WeakMap<File, Map<string, Observation>>()
+  const cache = observationCache<Observation>()
   async function inspectRow(
     row: Photo,
     signal: AbortSignal | undefined,
     step: number,
     qualityOnly: boolean,
   ): Promise<Observation> {
+    signal?.throwIfAborted()
     const key = JSON.stringify([
       step,
       row.index,
@@ -106,8 +108,7 @@ export const PlateAlign = (function (root) {
       row.snapshot.auto.modified,
       row.snapshot.segments.outer,
     ])
-    const prev = cache.get(row.file) || new Map<string, Observation>()
-    const cached = prev.get(key)
+    const cached = cache.get(row.file, key)
     if (cached && (qualityOnly || cached.features)) return cached
     const m = await PlateMosaic.render(
       [row],
@@ -131,11 +132,15 @@ export const PlateAlign = (function (root) {
             },
             signal,
           )
+      signal?.throwIfAborted()
       const evidence: Evidence = cached?.evidence ?? PlateEdges.measure(m, row)
       const item = { key, features, evidence }
-      if (!cached && prev.size >= 2) prev.delete(prev.keys().next().value!)
-      prev.set(key, item)
-      cache.set(row.file, prev)
+      const size =
+        512 +
+        2 * key.length +
+        evidence.edges.length * 256 +
+        (features?.points.reduce((n, p) => n + p.vec.byteLength + 256, 0) ?? 0)
+      cache.put(row.file, key, item, size)
       return item
     } finally {
       m.canvas.width = m.canvas.height = 0
@@ -162,6 +167,7 @@ export const PlateAlign = (function (root) {
     rows: Photo[],
     { anchors = {}, tolerance = 2, signal, progress = () => {}, qualityOnly = false }: Options = {},
   ) {
+    signal?.throwIfAborted()
     check(rows)
     const measurements: Record<number, Evidence> = {},
       descriptors = new Map<number, Descriptor>(),
@@ -204,6 +210,7 @@ export const PlateAlign = (function (root) {
           Math.min(1, tolerance),
           signal,
         )
+        signal?.throwIfAborted()
         if (m.ok) links.push({ a, b, pairs: m.pairs, method: "features" })
         else misses.push(`#${a + 1} ↔ #${b + 1}：${m.reason}`)
       }
@@ -227,6 +234,13 @@ export const PlateAlign = (function (root) {
       )
     return { links, graph, measurements, misses }
   }
-  return Object.freeze({ solve, analyze, featureStats })
+  return Object.freeze({
+    solve,
+    analyze,
+    featureStats,
+    cacheStats: cache.stats,
+    clearCache: cache.clear,
+    dropCache: cache.drop,
+  })
 })(globalThis)
 Object.assign(typeof window === "undefined" ? globalThis : window, { PlateAlign })

@@ -1,4 +1,4 @@
-// node --test scripts/eval/risk_map.test.cjs
+// node --test tests/unit/risk_map.test.cjs
 const test=require("node:test"),assert=require("node:assert/strict");
 global.window={};
 require("../../web/lib/risk-map.ts");

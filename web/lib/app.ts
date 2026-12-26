@@ -1,4 +1,12 @@
-import { initScan, scanFrame, scanStats } from "./scan.ts"
+import { bindOutline, type RowState } from "./outline.ts"
+import { initCameraPanel, selectedCamera } from "./camera-panel.ts"
+import { applyCamera, type CameraProfile, type Frame } from "./camera.ts"
+import { outerModel } from "./outer-model.ts"
+import { bindDimensions } from "./dimension-panel.ts"
+import { changeLength, listLines, type Shape } from "./dimension-edit.ts"
+import { beginPhase, endPhase } from "./timing.ts"
+import { extractTemplate, cancelTemplate, templateStats, type Packet } from "./template-tasks.ts"
+import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
 ;(function () {
   "use strict"
   type Pt = [number, number]
@@ -7,7 +15,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
   type Layer = Group | "autoOuter" | "autoInner"
   type Segment = { points: Pt[]; closed: boolean }
   type SegmentSet = Record<Group, Segment[]>
-  type Automatic = Record<Group, Edge[]> & { sizeMm: Pt | null; modified?: boolean }
+  type Automatic = Record<Group, Edge[]> & { audit?: Audit; sizeMm: Pt | null; modified?: boolean }
   type Stroke = {
     kind: Group
     auto: boolean
@@ -47,6 +55,12 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     layout_error?: string
     multitarget_error?: string
     multitarget: Warp
+    selfcal_status?: string
+    min_sheets?: number
+    correction?: Pt
+    markers: Frame["markers"]
+    cameraProfile?: CameraProfile
+    cameraFit?: { H: number[][]; rms: number }
     selfcal_error?: string
     selfcal?: {
       model: string
@@ -80,7 +94,14 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     naturalHeight?: number
     close?: () => void
   }
-  type Result = { result: Analysis; elapsedMs: number; bitmap: BitmapSource; width: number; height: number }
+  type Result = {
+    packet?: Packet
+    result: Analysis
+    elapsedMs: number
+    bitmap: BitmapSource
+    width: number
+    height: number
+  }
   type Snapshot = {
     segments: SegmentSet
     auto: Automatic
@@ -292,9 +313,26 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
           scTag,
         sc.mismatch_suspected || sc.residual_warning ? "warn" : "ok",
       ]
+    } else if (res.cameraFit) {
+      rows[7] = [
+        "镜头校正",
+        `已应用预标定配置 · 单靶重投影 RMS ${res.cameraFit.rms.toFixed(3)} px`,
+        res.cameraFit.rms > 0.25 ? "warn" : "",
+      ]
     } else if (res.selfcal_error) {
       rows[7] = ["畸变自标定", "未执行：" + res.selfcal_error, "warn"]
     }
+    if (
+      !res.cameraFit &&
+      !res.selfcal &&
+      !res.selfcal_error &&
+      res.multitarget?.sheets.length < (res.min_sheets ?? 4)
+    )
+      rows[7] = [
+        "镜头校正",
+        `${res.multitarget.sheets.length === 1 ? "单靶" : "多靶"}透视标定完成；未校正镜头。畸变自标定需 ${res.min_sheets ?? 4} 张纸，或为单靶选择预标定配置。`,
+        "info",
+      ]
     const measure: Measure = window.PlatePrecision.assess(res, window.PlatePrecision.closed(wb), wb)
     rows.push(["用户精度目标", measure.text, measure.over ? "err" : ""])
     rows.push([
@@ -583,7 +621,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
   }
 
   type Control<K extends string> = K extends
-    "focalPx" | "printedSpan" | "thicknessMm" | "photoInput" | "wbAutoClose" | "wbExtendMm"
+    "printedSpanY" | "focalPx" | "printedSpan" | "thicknessMm" | "photoInput" | "wbAutoClose" | "wbExtendMm"
     ? HTMLInputElement
     : K extends "wbGlCanvas" | "wbOverlayCanvas"
       ? HTMLCanvasElement
@@ -918,7 +956,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     if (res.selfcal_error && risk !== "high") notes.push("自标定提示：" + res.selfcal_error)
     var measure = summary.measure
     el("precisionSummary").textContent = measure.text
-    window.PlatePrecision.renderChecks(wb.sourceFile, wb)
+    renderOutline()
     if (el("photoFeedback").dataset.completed && wb.lastSummaryArgs?.res === res)
       showCompleted(res, wb.lastSummaryArgs.elapsed, measure)
     if (res.printScale)
@@ -944,15 +982,12 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     var severity = { high: "high", medium: "warn", unknown: "unknown", none: "ok" }[measure.level]
     if (brief) {
       brief.dataset.risk = severity
-      var size = wb.auto.sizeMm
-        ? wb.auto.sizeMm
-            .map(function (x) {
-              return x.toFixed(1)
-            })
-            .join(" × ") + " mm"
-        : window.PlatePrecision.closed(wb)
-          ? "外框已修改"
-          : "未检出完整外框"
+      const size = currentModel.complete
+        ? `外框已闭合 · ${currentModel.sorted.length} 个轮廓` +
+          (wb.auto.sizeMm && currentModel.sorted.length === 1 && !manualCount("outer")
+            ? " · " + wb.auto.sizeMm.map((x) => x.toFixed(1)).join(" × ") + " mm"
+            : "")
+        : currentModel.graph.issues.join("；") || "未绘制外框 · 可单独调整线段"
       brief.textContent =
         size +
         " · 外框 " +
@@ -1109,11 +1144,17 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
   }
   function scaleMode() {
     var mode = el("printMode").value
-    return mode === "measured" ? "measured:" + Number(el("printedSpan").value) : mode
+    return mode === "measured"
+      ? "measured:" +
+          Number(el("printedSpan").value) +
+          (el("printedSpanY").value ? ":" + Number(el("printedSpanY").value) : "")
+      : mode
   }
   function setScaleMode(value: string) {
     var parts = String(value || "auto").split(":")
     el("printMode").value = parts[0]
+    if (parts[0] === "measured" && el("printedSpanY").value !== (parts[2] || ""))
+      el("printedSpanY").value = parts[2] || ""
     el("spanField").hidden = parts[0] !== "measured"
     if (parts[1] && Number(parts[1]) > 0 && Number(el("printedSpan").value) !== Number(parts[1]))
       el("printedSpan").value = parts[1]
@@ -1121,11 +1162,50 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
   function finishDraft() {
     if (wb.active.length) wbEndSegment(true, false)
   }
+  function calibrationFrame(res: Analysis, width: number, height: number): Frame {
+    const sheets = res.multitarget?.sheets
+    if (
+      !res.ok ||
+      sheets?.length !== 1 ||
+      res.paper?.ambiguous ||
+      !res.paper?.format ||
+      sheets[0].rotation_ambiguous ||
+      res.markers?.length !== 4
+    )
+      throw Error("预标定需要同一张纸的四枚完整角标和明确纸型")
+    return {
+      width,
+      height,
+      markers: res.markers,
+      format: res.paper.format,
+      shift: sheets[0].cyclic_shift ?? 0,
+    }
+  }
+  async function analyzeBoard(file: File): Promise<Frame> {
+    if (file.size > 80 * 1024 * 1024) throw Error("单张照片超过 80 MiB")
+    const engine = await ensureWasm(),
+      bitmap = await loadBitmap(file)
+    const width = bitmap.width,
+      height = bitmap.height
+    if (width * height > 50000000) {
+      bitmap.close?.()
+      throw Error("标定图像过大")
+    }
+    const out = await decodeAndAnalyze(file, engine, null, bitmap, null, true)
+    try {
+      return calibrationFrame(out.result, width, height)
+    } finally {
+      out.bitmap.close?.()
+    }
+  }
   async function decodeAndAnalyze(
     file: File,
     wasm: Engine,
     focalValue: number | null,
     preBitmap?: BitmapSource,
+    profile: CameraProfile | null = selectedCamera(),
+    boardOnly = false,
+    ticket?: number,
   ): Promise<Result> {
     var src = preBitmap || (await loadBitmap(file))
     var w = src.width || src.naturalWidth || 0,
@@ -1152,21 +1232,26 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
         focalValue,
         (data) => wasm.analyze_rgba(data, w, h, focalValue),
         restore,
+        ticket === undefined ? undefined : ticket === photoTicket ? photoScan.signal : AbortSignal.abort(),
       )
     } catch (e) {
       src.close?.()
       throw e
     }
     const res: Analysis = JSON.parse(frame.json)
-    if (res.ok && res.multitarget && !res.multitarget_error) {
+    if (!boardOnly && res.ok && res.multitarget && !res.multitarget_error) {
       try {
+        if (profile && res.multitarget.sheets.length === 1) {
+          res.cameraFit = applyCamera(calibrationFrame(res, w, h), profile)
+          res.cameraProfile = profile
+        }
         res.printScale = PlatePrintScale.calibrate(res, mode, (bounds?: Bounds) =>
           PlateTemplateExtract.rectify({
             sourceCanvas: ctx.canvas,
             data: frame.rgba,
-            H: res.selfcal?.solution?.plane_to_image || res.multitarget.plane_to_image,
-            cam: res.selfcal?.camera,
-            dist: res.selfcal?.coefficients,
+            H: res.cameraFit?.H || res.selfcal?.solution?.plane_to_image || res.multitarget.plane_to_image,
+            cam: res.cameraProfile ?? res.selfcal?.camera,
+            dist: res.cameraProfile ?? res.selfcal?.coefficients,
             bounds: bounds || { minX: -45, minY: -45, maxX: 345, maxY: 465 },
             mmPerPx: 1,
             maxSide: 540,
@@ -1185,7 +1270,39 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     }
     var elapsed = performance.now() - t0
 
-    return { result: res, elapsedMs: elapsed, bitmap: src, width: w, height: h }
+    const output: Result = { result: res, elapsedMs: elapsed, bitmap: src, width: w, height: h }
+    if (
+      ticket !== undefined &&
+      ticket === photoTicket &&
+      res.ok &&
+      !res.layout_error &&
+      !res.multitarget_error &&
+      res.multitarget?.plane_to_image &&
+      !(wb.sourceFile === file && wb.auto.modified)
+    ) {
+      const H = res.cameraFit?.H ?? res.selfcal?.solution?.plane_to_image ?? res.multitarget.plane_to_image,
+        cam = res.cameraProfile ?? res.selfcal?.camera,
+        dist = res.cameraProfile ?? res.selfcal?.coefficients
+      const start = beginPhase()
+      output.packet = await extractTemplate(
+        {
+          width: w,
+          height: h,
+          rgba: frame.rgba,
+          H,
+          cam,
+          dist,
+          res: { markers: res.markers },
+          sheets: buildSheets(res),
+          imagePlaneBounds: imageFootprint(H, w, h, cam, dist).imagePlaneBounds,
+        },
+        start !== undefined,
+        file.type === "image/jpeg",
+        templateModule(),
+      )
+      if (output.packet) endPhase("extractWorker", start)
+    }
+    return output
   }
   function setBatchBar(show: boolean, text?: string, pct?: number) {
     var bar = el("wbBatchBar")
@@ -1373,10 +1490,8 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     wbRender()
   }
   // 与 plate-core::distortion::undistort_px 同源的不动点逆畸变（供原图足迹计算）
-  function wbUndistortPx(u: number, v: number): Pt {
-    if (!wb.cam || !wb.dist) return [u, v]
-    var cam = wb.cam,
-      d = wb.dist
+  function wbUndistortPx(u: number, v: number, cam?: Camera | null, d?: Lens | null): Pt {
+    if (!cam || !d) return [u, v]
     var xd = (u - cam.cx) / cam.fx,
       yd = (v - cam.cy) / cam.fy
     var xu = xd,
@@ -1418,7 +1533,72 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     var center = wb.mouseInside && wb.mousePx ? screenToPlane(wb.mousePx) : wb.mousePlane || wb.viewCenter
     return { center: center, zoom: wb.loupeZoom, clamped: false, safe: wb.imageHull || null }
   }
+  function imageFootprint(
+    H: number[][] | null,
+    w: number,
+    h: number,
+    cam?: Camera | null,
+    dist?: Lens | null,
+  ) {
+    let imageHull: Pt[] | null = null,
+      imagePlaneBounds: Bounds | null = null
+    if (H) {
+      const Hi = inv3(H)
+      if (Hi) {
+        // 原图边界在平面中的精确足迹：先逆畸变（若有 D1），再经 H⁻¹ 映射；
+        // 每边取 5 点以覆盖桶形/枕形畸变导致的弯曲边界，供放大镜安全区收缩使用
+        var border = []
+        for (var bi = 0; bi < 5; bi++) {
+          var t = bi / 4
+          border.push([t * w, 0], [w, t * h], [(1 - t) * w, h], [0, (1 - t) * h])
+        }
+        var cs = border
+          .map(function (pt): Pt {
+            var u = wbUndistortPx(pt[0], pt[1], cam, dist)
+            var z = Hi[2][0] * u[0] + Hi[2][1] * u[1] + Hi[2][2]
+            return [
+              (Hi[0][0] * u[0] + Hi[0][1] * u[1] + Hi[0][2]) / z,
+              (Hi[1][0] * u[0] + Hi[1][1] * u[1] + Hi[1][2]) / z,
+            ]
+          })
+          .filter(function (p) {
+            return isFinite(p[0]) && isFinite(p[1])
+          })
+        if (cs.length >= 3) {
+          imageHull = convexHull(cs)
+          imagePlaneBounds = {
+            minX: Math.min.apply(
+              null,
+              cs.map(function (p) {
+                return p[0]
+              }),
+            ),
+            maxX: Math.max.apply(
+              null,
+              cs.map(function (p) {
+                return p[0]
+              }),
+            ),
+            minY: Math.min.apply(
+              null,
+              cs.map(function (p) {
+                return p[1]
+              }),
+            ),
+            maxY: Math.max.apply(
+              null,
+              cs.map(function (p) {
+                return p[1]
+              }),
+            ),
+          }
+        }
+      }
+    }
+    return { imageHull, imagePlaneBounds }
+  }
   function planeH() {
+    if (wb.res?.cameraFit) return wb.res.cameraFit.H
     if (wb.res && wb.res.selfcal && wb.res.selfcal.solution && wb.res.selfcal.solution.plane_to_image)
       return wb.res.selfcal.solution.plane_to_image
     return wb.res && wb.res.multitarget ? wb.res.multitarget.plane_to_image : null
@@ -1570,6 +1750,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     var gl = wb.gl,
       u = wb.uni
     if (!gl || !wb.glCanvas) return
+    const renderStart = beginPhase()
     gl.viewport(0, 0, wb.glCanvas.width, wb.glCanvas.height)
     gl.disable(gl.SCISSOR_TEST)
     gl.clearColor(0.91, 0.93, 0.95, 1)
@@ -1597,6 +1778,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       gl.disable(gl.SCISSOR_TEST)
     }
     wbRenderOverlay(lr, lv)
+    endPhase("render", renderStart)
   }
   function drawSceneOverlay(
     ctx: CanvasRenderingContext2D,
@@ -1773,6 +1955,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       drawLengthLabels(wb.segments.inner, "#2563eb", "inner", wb.layers.inner)
     }
     if (wb.exporting) return
+    if (!isLoupe) drawChecks(ctx, toScreen)
     if (wb.active.length) {
       var draft = wb.active.slice()
       if (wb.mouseInside && wb.mousePx) draft.push(wbSnapPoint(screenToPlane(wb.mousePx)))
@@ -1935,6 +2118,574 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       ctx.stroke()
     }
   }
+  type Audit = RowState & { sx: number; sy: number; applied?: boolean }
+  type BaseView = {
+    H: number[][]
+    sheets: Pt[][]
+    imageHull?: Pt[] | null
+    bounds?: Bounds | null
+    nominal?: object | null
+  }
+  let baseView: BaseView | null = null,
+    selectedPair: Pt | null = null,
+    previewScale: Pt | null = null
+  let tolerance = 0.1,
+    selectedLine = 0,
+    selectedGroup = -1,
+    gapIndex = 0
+  let currentModel = outerModel({}),
+    lineList: ReturnType<typeof listLines> = [],
+    draftShape: Shape | null = null,
+    markedGap: Edge | null = null,
+    activePhoto: File | null = null
+  function pointsOf() {
+    return currentModel.points
+  }
+  function outlineKey(points: Pt[]) {
+    return JSON.stringify(
+      currentModel.sorted.length === 1 && currentModel.complete ? points : [currentModel.pairs, points],
+    )
+  }
+  function refreshDimensions() {
+    if (activePhoto !== wb.sourceFile) {
+      activePhoto = wb.sourceFile
+      selectedLine = gapIndex = 0
+      selectedGroup = -1
+    }
+    draftShape = null
+    markedGap = null
+    lineList = listLines(wb)
+    currentModel = outerModel(wb, tolerance)
+    if (!currentModel.edges.length) lineList.forEach((l, i) => currentModel.append(l.edge, i))
+    if (!lineList[selectedLine]) selectedLine = 0
+    if (!currentModel.sorted[selectedGroup]) selectedGroup = -1
+  }
+  function renderEditor() {
+    const host = el("dimensionPanel"),
+      src = wb.sourceCanvas,
+      model = currentModel
+    const check = () => {
+      if (
+        src !== wb.sourceCanvas ||
+        model !== currentModel ||
+        wb.drag ||
+        wb.active.length ||
+        review?.busy() ||
+        window.PlateStudio.busy()
+      )
+        throw Error("请先结束当前操作，再重新预览。")
+    }
+    const applyDraft = () => {
+      check()
+      if (!draftShape) throw Error("请重新预览。")
+      wbPush()
+      wbResetFocus()
+      wb.auto.outer = draftShape.auto.outer
+      wb.auto.inner = draftShape.auto.inner
+      for (const k of ["outer", "inner"] as const)
+        wb.segments[k] = draftShape.segments[k].map((s) => ({ points: s.points, closed: !!s.closed }))
+      wb.auto.modified = true
+      wb.auto.sizeMm = null
+      draftShape = null
+      wbSync()
+    }
+    bindDimensions(host, lineList, selectedLine, {
+      select(i) {
+        selectedLine = i
+        selectedPair = null
+        markedGap = null
+        wbRender()
+      },
+      preview(i, mm, anchor, linked, mode, ref) {
+        check()
+        if (previewScale || draftShape) throw Error("请先取消其他预览。")
+        draftShape = changeLength(wb, i, mm, anchor, linked, mode, ref)
+        markedGap = null
+        wbRender()
+      },
+      apply: applyDraft,
+      cancel() {
+        draftShape = null
+        wbRender()
+      },
+    })
+    for (const sel of ["dimensionLine", "dimensionRef"]) {
+      const control = document.getElementById(sel) as HTMLSelectElement | null
+      if (control)
+        currentModel.slots.forEach((slot, i) => {
+          const opt = control.options[slot]
+          if (opt) opt.text = `边 ${i + 1} · ${opt.text.replace(/^[0-9]+ · /, "")}`
+        })
+    }
+    const panel = document.createElement("section")
+    panel.className = "dim-editor"
+    panel.id = "outlineTools"
+    host.prepend(panel)
+    const report = document.createElement("p")
+    report.setAttribute("role", "status")
+    report.id = "outlineReport"
+    const { graph, sorted, complete, edges } = model
+    const hint = complete
+      ? `已闭合 · ${sorted.length} 个轮廓，${edges.length} 条外框边`
+      : edges.length
+        ? `闭合 ${sorted.length} 个 · ${graph.issues.join("；") || "外框未闭合"}`
+        : "没有外框，仍可编辑内线"
+    report.textContent =
+      hint + (graph.gaps.length ? ` · 最近缺口 ${wbDistance(...graph.gaps[0]).toFixed(4)} mm` : "")
+    panel.append(report)
+    const actions = document.createElement("div")
+    actions.className = "outline-actions"
+    panel.append(actions)
+    function action(id: string, title: string, run: () => void) {
+      const btn = PlateUI.create("ghost")
+      btn.id = id
+      btn.textContent = title
+      btn.onclick = () => {
+        try {
+          run()
+        } catch (e) {
+          report.textContent = String(e)
+        }
+      }
+      actions.append(btn)
+      return btn
+    }
+    action("outlineRebuild", "重建外框", () => {
+      check()
+      selectedGroup = -1
+      renderOutline()
+      wbRender()
+      el("outlineReport").textContent = "已重新连接与排序（未改坐标） · " + el("outlineReport").textContent
+    })
+    if (sorted.length > 1) {
+      const choice = document.createElement("select")
+      choice.id = "outlineGroup"
+      choice.setAttribute("aria-label", "选择轮廓")
+      choice.add(new Option("全部轮廓", "-1"))
+      sorted.forEach((r, i) => choice.add(new Option(`轮廓 ${i + 1} · ${r.length} 边`, String(i))))
+      choice.value = String(selectedGroup)
+      choice.onchange = () => {
+        selectedGroup = Number(choice.value)
+        selectedLine = model.slots[Math.max(0, model.groups.indexOf(selectedGroup))] ?? 0
+        renderOutline()
+        wbRender()
+      }
+      actions.append(choice)
+    }
+    if (graph.gaps.length) {
+      action("outlineLocate", "定位缺口", () => {
+        const idx = gapIndex++ % graph.gaps.length
+        markedGap = graph.gaps[idx]
+        const [a, b] = markedGap
+        wb.viewCenter = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
+        wb.scale = Math.max(
+          0.05,
+          Math.min(40, Math.min(wb.cssW, wb.cssH) / Math.max(10, wbDistance(a, b) * 2)),
+        )
+        report.textContent = `候选缺口 ${idx + 1}/${graph.gaps.length} · ${wbDistance(a, b).toFixed(4)} mm`
+        wbRender()
+      })
+      const label = document.createElement("label"),
+        input = PlateUI.create("input") as HTMLInputElement
+      input.id = "outlineTolerance"
+      input.type = "number"
+      input.min = "0"
+      input.max = "5"
+      input.step = "any"
+      input.value = String(tolerance)
+      input.style.width = "6rem"
+      label.append("修复容差 (mm) ", input)
+      panel.append(label)
+      const preview = action("outlineRepair", "预览修复", () => {
+        check()
+        if (previewScale || draftShape) throw Error("请先取消其他预览。")
+        const t = input.valueAsNumber
+        if (!Number.isFinite(t) || t < 0 || t > 5) throw Error("请输入 0–5 mm 的修复容差")
+        tolerance = t
+        const copy = structuredClone({ auto: wb.auto, segments: wb.segments }),
+          m = outerModel(copy, t)
+        if (!m.graph.repairs.length) throw Error("容差内无唯一可连接的端点对，请定位缺口后手动补线。")
+        for (const [a, b] of m.graph.repairs) {
+          const x = (a[0] + b[0]) / 2,
+            y = (a[1] + b[1]) / 2
+          a[0] = b[0] = x
+          a[1] = b[1] = y
+        }
+        const after = outerModel(copy, t)
+        if (
+          after.graph.loose.length >= graph.loose.length ||
+          after.graph.issues.some((s) => !s.includes("未闭合"))
+        )
+          throw Error("修复可能造成重叠、分支或退化，请手动调整。")
+        draftShape = copy
+        markedGap = null
+        report.textContent = `将 ${m.graph.repairs.length} 对端点移至各自中点，剩余 ${after.graph.loose.length} 个未连接端点。尚未应用。`
+        commit.hidden = cancel.hidden = false
+        preview.disabled = true
+        wbRender()
+      })
+      const commit = action("outlineRepairApply", "确认修复", applyDraft),
+        cancel = action("outlineRepairCancel", "取消修复", () => {
+          draftShape = null
+          commit.hidden = cancel.hidden = true
+          preview.disabled = false
+          report.textContent = hint
+          wbRender()
+        })
+      commit.hidden = cancel.hidden = true
+      input.oninput = () => {
+        if (!cancel.hidden) cancel.click()
+      }
+    }
+  }
+  function syncProjection() {
+    if (!baseView || !wb.H || !wb.res) return
+    const { sx = 1, sy = 1 } = wb.auto.audit || {}
+    if (wb.res.correction?.[0] === sx && wb.res.correction[1] === sy) return
+    wb.res.correction = [sx, sy]
+    const project = ([x, y]: Pt): Pt => [x * sx, y * sy]
+    wb.H = sx === 1 && sy === 1 ? baseView.H : baseView.H.map(([a, b, c]) => [a / sx, b / sy, c])
+    wb.sheets = baseView.sheets.map((s) => s.map(project))
+    wb.hull = convexHull(wb.sheets.flat())
+    wb.imageHull = baseView.imageHull?.map(project) ?? null
+    const b = baseView.bounds
+    wb.imagePlaneBounds = b
+      ? { minX: b.minX * sx, minY: b.minY * sy, maxX: b.maxX * sx, maxY: b.maxY * sy }
+      : null
+    wb.nominalView = sx === 1 && sy === 1 ? baseView.nominal : null
+  }
+  function renderOutline() {
+    refreshDimensions()
+    const host = el("dimensionCheck") as HTMLDetailsElement,
+      points = pointsOf()
+    host.ontoggle = null
+    selectedPair = previewScale = null
+    host.hidden = !wb.sourceFile || !lineList.length
+    if (!host.hidden) renderEditor()
+    if (host.hidden) {
+      el("dimensionPanel").replaceChildren()
+      el("outlineMount").replaceChildren()
+      return
+    }
+    if (points.length > 512) {
+      el("outlineMount").textContent = "核对表最多支持 512 个顶点，仍可单独编辑线段。"
+      return
+    }
+    const key = outlineKey(points),
+      prior = wb.auto.audit
+    const audit: Audit =
+      prior?.key === key
+        ? prior
+        : {
+            key,
+            checks: [],
+            sx: prior?.sx ?? 1,
+            sy: prior?.sy ?? 1,
+            applied: prior?.applied,
+            locked: prior?.locked,
+          }
+    if (prior && prior.key !== key) {
+      wb.auto.audit = audit
+      if (prior.checks.length) setFeedback(el("wbFeedback"), "外框已改变，请重新关联实测边。", "warn")
+    }
+    const source = wb.sourceCanvas,
+      model = currentModel
+    const valid = () =>
+      source === wb.sourceCanvas &&
+      currentModel === model &&
+      outlineKey(pointsOf()) === key &&
+      !review?.busy() &&
+      !window.PlateStudio.busy()
+    bindOutline(
+      host,
+      points,
+      audit,
+      PlatePrecision.target,
+      {
+        change(checks) {
+          if (!valid()) return
+          editEpoch++
+          wb.auto.audit = { ...audit, checks: structuredClone(checks) }
+          previewScale = null
+          review.save()
+          window.PlateStudio.invalidate()
+          wbRender()
+        },
+        highlight(a, b) {
+          const slot =
+            currentModel.slots[
+              currentModel.pairs.findIndex(([i, j]) => (i === a && j === b) || (i === b && j === a))
+            ]
+          if (slot != null && slot !== selectedLine && !draftShape) {
+            selectedLine = slot
+            renderEditor()
+          }
+          selectedPair = points[a] && points[b] ? [a, b] : null
+          wbRender()
+        },
+        preview(x, y) {
+          if (draftShape && (x !== 1 || y !== 1)) throw Error("请先取消局部编辑或缺口修复预览。")
+          previewScale = x === 1 && y === 1 ? null : [x, y]
+          wbRender()
+        },
+        apply(x, y) {
+          if (
+            draftShape ||
+            !valid() ||
+            wb.active.length ||
+            wb.drag ||
+            !wb.res ||
+            wb.res.printScale?.mode !== scaleMode()
+          ) {
+            setFeedback(el("wbFeedback"), "请结束绘制并确认当前标定后再校正。", "warn")
+            return
+          }
+          const sx = audit.sx * x,
+            sy = audit.sy * y
+          if (![sx, sy].every((n) => Number.isFinite(n) && n >= 0.5 && n <= 2)) {
+            setFeedback(el("wbFeedback"), "累计尺度超出安全范围，请检查单位与标定。", "error")
+            return
+          }
+          wbPush()
+          wbResetFocus()
+          const seen = new Set<Pt>()
+          wbEachPath((path) => {
+            for (const p of path.pts)
+              if (!seen.has(p)) {
+                seen.add(p)
+                p[0] *= x
+                p[1] *= y
+              }
+          }, true)
+          if (wb.crop) {
+            wb.crop[0] *= x
+            wb.crop[2] *= x
+            wb.crop[1] *= y
+            wb.crop[3] *= y
+          }
+          wb.viewCenter = [wb.viewCenter[0] * x, wb.viewCenter[1] * y]
+          wb.auto.audit = {
+            key: outlineKey(pointsOf()),
+            checks: structuredClone(wb.auto.audit?.checks || audit.checks),
+            sx,
+            sy,
+            applied: true,
+            locked: [
+              ...new Set([
+                ...(audit.locked || []),
+                ...(wb.auto.audit?.checks || audit.checks)
+                  .filter((c) => c.use === "fit")
+                  .map((c) => `${Math.min(c.a, c.b)}:${Math.max(c.a, c.b)}`),
+              ]),
+            ],
+          }
+          wb.auto.modified = true
+          wb.auto.sizeMm = wb.auto.outer.length
+            ? PlateTemplateExtract.spans(wb.auto.outer.map((e) => e[0]))
+            : null
+          wbSync()
+          setFeedback(
+            el("wbFeedback"),
+            `已应用外框校正 X ×${sx.toFixed(6)}，Y ×${sy.toFixed(6)}。Ctrl+Z 可撤销，校准边不计为验证。`,
+            "info",
+          )
+        },
+      },
+      currentModel.pairs,
+    )
+    if (selectedGroup >= 0) {
+      const note = document.createElement("p")
+      note.textContent = "仅过滤显示；校准、统计仍涵盖全部已录入的距离。"
+      el("outlineMount").prepend(note)
+    }
+    if (selectedGroup >= 0)
+      host.querySelectorAll<HTMLElement>("tr[data-edge]").forEach((row) => {
+        row.hidden = currentModel.groups[Number(row.dataset.edge)] !== selectedGroup
+      })
+    if (audit.applied) {
+      const reset = PlateUI.create("ghost")
+      reset.textContent = "重置外框尺度校正"
+      reset.onclick = () => {
+        if (!valid() || wb.drag || wb.active.length || draftShape || previewScale) {
+          setFeedback(el("wbFeedback"), "请先结束操作或取消预览。", "warn")
+          return
+        }
+        wbPush()
+        wbResetFocus()
+        const seen = new Set<Pt>()
+        wbEachPath((path) => {
+          for (const p of path.pts)
+            if (!seen.has(p)) {
+              seen.add(p)
+              p[0] /= audit.sx
+              p[1] /= audit.sy
+            }
+        }, true)
+        if (wb.crop)
+          wb.crop = [
+            wb.crop[0] / audit.sx,
+            wb.crop[1] / audit.sy,
+            wb.crop[2] / audit.sx,
+            wb.crop[3] / audit.sy,
+          ]
+        wb.viewCenter = [wb.viewCenter[0] / audit.sx, wb.viewCenter[1] / audit.sy]
+        wb.auto.audit = { key: outlineKey(pointsOf()), checks: wb.auto.audit?.checks ?? [], sx: 1, sy: 1 }
+        wb.auto.sizeMm = wb.auto.outer.length
+          ? PlateTemplateExtract.spans(wb.auto.outer.map((e) => e[0]))
+          : null
+        wbSync()
+      }
+      el("outlineMount").append(reset)
+    }
+  }
+  function drawChecks(ctx: CanvasRenderingContext2D, toScreen: (p: Pt) => Pt) {
+    if (!(el("dimensionCheck") as HTMLDetailsElement).open || el("dimensionCheck").hidden) return
+    const pts = pointsOf()
+    if (!pts.length) return
+    ctx.save()
+    ctx.font = "bold 12px sans-serif"
+    ctx.textAlign = "center"
+    ctx.textBaseline = "middle"
+    if (previewScale) {
+      const [sx, sy] = previewScale
+      ctx.setLineDash([7, 4])
+      ctx.strokeStyle = "#9333ea"
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      wbEachPath((path) => {
+        path.pts.forEach(([x, y], i) => {
+          const p = toScreen([x * sx, y * sy])
+          if (!i) ctx.moveTo(...p)
+          else ctx.lineTo(...p)
+        })
+        if (path.closed) ctx.closePath()
+      })
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
+    const stroke = (edge: Edge, color: string) => {
+      ctx.strokeStyle = color
+      ctx.lineWidth = 3
+      ctx.beginPath()
+      ctx.moveTo(...toScreen(edge[0]))
+      ctx.lineTo(...toScreen(edge[1]))
+      ctx.stroke()
+    }
+    const chosen = lineList[selectedLine]
+    if (chosen && !selectedPair) stroke(chosen.edge, "#f97316")
+    if (draftShape) {
+      ctx.setLineDash([6, 3])
+      listLines(draftShape).forEach(({ edge }, i) => {
+        if (edge.some((p, k) => !lineList[i] || wbDistance(p, lineList[i].edge[k]) > 1e-8))
+          stroke(edge, "#a855f7")
+      })
+      ctx.setLineDash([])
+    }
+    if (markedGap) stroke(markedGap, "#e11d48")
+    for (const p of currentModel.graph.loose) {
+      ctx.strokeStyle = "#e11d48"
+      ctx.lineWidth = 3
+      ctx.beginPath()
+      ctx.arc(...toScreen(p), 7, 0, 2 * Math.PI)
+      ctx.stroke()
+    }
+    const labelled = new Set<number>()
+    currentModel.pairs.forEach(([i, j], index) => {
+      if (selectedGroup >= 0 && currentModel.groups[index] !== selectedGroup) return
+      const p = pts[i],
+        a = toScreen(p),
+        b = toScreen(pts[j]),
+        x = (a[0] + b[0]) / 2,
+        y = (a[1] + b[1]) / 2
+      const row = wb.auto.audit?.checks.find((c) => (c.a === i && c.b === j) || (c.a === j && c.b === i))
+      const d = row ? Math.abs(wbDistance(p, pts[j]) - row.mm) - PlatePrecision.target : 0
+      ctx.fillStyle = !row
+        ? "#475569"
+        : row.use === "fit"
+          ? "#1d4ed8"
+          : d > 1e-7
+            ? "#be123c"
+            : d < -1e-7
+              ? "#047857"
+              : "#a16207"
+      ctx.beginPath()
+      ctx.arc(x, y, 12, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.fillStyle = "white"
+      ctx.fillText(String(index + 1), x, y)
+      ctx.strokeStyle = "white"
+      ctx.lineWidth = 3
+      for (const id of [i, j]) {
+        if (labelled.has(id)) continue
+        labelled.add(id)
+        const [u, v] = toScreen(pts[id])
+        ctx.strokeText(`P${id + 1}`, u, v - 12)
+        ctx.fillStyle = "#172554"
+        ctx.fillText(`P${id + 1}`, u, v - 12)
+      }
+    })
+    if (
+      chosen &&
+      (!selectedPair ||
+        currentModel.slots[
+          currentModel.pairs.findIndex(([i, j]) => i === selectedPair?.[0] && j === selectedPair?.[1])
+        ] === selectedLine)
+    ) {
+      chosen.edge.forEach((p, i) => {
+        const [x, y] = toScreen(p)
+        ctx.fillStyle = "#9a3412"
+        ctx.strokeStyle = "white"
+        ctx.lineWidth = 3
+        const text = i ? "终" : "起"
+        ctx.strokeText(text, x, y + 15)
+        ctx.fillText(text, x, y + 15)
+      })
+    }
+    if (selectedPair) {
+      const [a, b] = selectedPair
+      if (pts[a] && pts[b]) {
+        ctx.strokeStyle = "#f97316"
+        ctx.lineWidth = 4
+        ctx.beginPath()
+        ctx.moveTo(...toScreen(pts[a]))
+        ctx.lineTo(...toScreen(pts[b]))
+        ctx.stroke()
+      }
+    }
+    ctx.restore()
+  }
+  function focusEdge(p: Pt) {
+    const host = el("dimensionCheck") as HTMLDetailsElement
+    if (!host.open || host.hidden) return false
+    let best = 12 / wb.scale,
+      hit = -1
+    lineList.forEach(({ edge: [a, b], manual, kind }, i) => {
+      if (!wb.layers[manual ? kind : kind === "outer" ? "autoOuter" : "autoInner"]) return
+      const d = wbDistance(p, closestOnSegment(p, a, b))
+      if (d < best) {
+        best = d
+        hit = i
+      }
+    })
+    if (hit < 0) return false
+    const index = currentModel.slots.indexOf(hit)
+    if (selectedGroup >= 0 && currentModel.groups[index] !== selectedGroup) {
+      selectedGroup = -1
+      renderOutline()
+    }
+    selectedLine = hit
+    selectedPair = null
+    draftShape = null
+    markedGap = null
+    renderEditor()
+    const input =
+      host.querySelector<HTMLInputElement>(`[data-edge="${index}"] input[type=number]`) ??
+      host.querySelector<HTMLInputElement>("#dimensionTarget")
+    input?.focus()
+    input?.select()
+    wbRender()
+    return true
+  }
   function wbSnapshot() {
     return structuredClone({
       segments: wb.segments,
@@ -1947,11 +2698,14 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
   }
   function wbRestore(s: Snapshot) {
     Object.assign(wb, s)
+    syncProjection()
     wbResetFocus()
     if (wb.active.length) wbSetTool(wb.activeLayer)
     wbSync()
   }
   function wbSync() {
+    editEpoch++
+    syncProjection()
     var a = wb.lastSummaryArgs
     if (a) {
       wb.lastSummary = formatResultSummary(a.res, a.elapsed, a.selected, a.thickness)
@@ -1966,6 +2720,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     }
   }
   function wbPush() {
+    editEpoch++
     wb.history.push(wbSnapshot())
     if (wb.history.length > 80) wb.history.shift()
     wb.future = []
@@ -2558,13 +3313,68 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       }
     }, 120)
   }
+  async function requestExtraction() {
+    const source = wb.sourceCanvas,
+      H = wb.H,
+      res = wb.res,
+      fb = el("wbFeedback")
+    if (!source || !H || !res) return wbAutoExtract()
+    if (review.busy() || PlateStudio.busy() || wb.drag || wb.active.length || wb.auto.audit?.applied) {
+      setFeedback(fb, "请结束当前任务或绘制，并先撤销外框校正。", "warn")
+      return
+    }
+    if (importing) {
+      setFeedback(fb, "正在加载或重新标定，请稍后再提取。", "warn")
+      return
+    }
+    const ticket = nextPhotoTicket(),
+      revision = editEpoch
+    setFeedback(fb, "正在后台重新提取外框与内线…", "info")
+    try {
+      const { width, height } = source,
+        ctx = source.getContext("2d", { willReadFrequently: true })
+      if (!ctx) throw Error("无法读取照片")
+      const view = wb.nominalView as { H: number[][]; sheets: Pt[][]; imagePlaneBounds: Bounds | null } | null
+      const packet = await extractTemplate(
+        {
+          width,
+          height,
+          rgba: ctx.getImageData(0, 0, width, height).data,
+          H: view?.H ?? H,
+          sheets: view?.sheets ?? wb.sheets,
+          cam: wb.cam,
+          dist: wb.dist,
+          res: { markers: res.markers },
+          imagePlaneBounds: view ? view.imagePlaneBounds : (wb.imagePlaneBounds ?? null),
+        },
+        beginPhase() !== undefined,
+        false,
+        templateModule(),
+      )
+      if (ticket !== photoTicket || source !== wb.sourceCanvas) return
+      if (
+        revision !== editEpoch ||
+        wb.H !== H ||
+        wb.active.length ||
+        wb.drag ||
+        review.busy() ||
+        PlateStudio.busy()
+      ) {
+        setFeedback(fb, "工作台状态已变化，未覆盖当前编辑。", "warn")
+        return
+      }
+      return wbRecognize(null, packet)
+    } catch (e) {
+      if (ticket === photoTicket) setFeedback(fb, "重新提取失败：" + String(e), "error")
+    }
+  }
   function wbAutoExtract() {
     return wbRecognize(null)
   }
   function wbTemplatePickAt(plane: Pt) {
     return wbRecognize(plane)
   }
-  function wbRecognize(plane: Pt | null) {
+  function wbRecognize(plane: Pt | null, packet?: Packet) {
     var fb = el("wbFeedback"),
       api = window.PlateTemplateExtract
     if (!wb.H || !wb.sourceCanvas || !api) {
@@ -2572,10 +3382,11 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       return null
     }
     try {
-      const out = api.autoDetect(
-        wb as Parameters<typeof api.autoDetect>[0],
-        plane ? { clickPlane: plane } : {},
-      )
+      const extraction = beginPhase()
+      const out = packet
+        ? api.restoreWorker(wb as Parameters<typeof api.autoDetect>[0], packet)
+        : api.autoDetect(wb as Parameters<typeof api.autoDetect>[0], plane ? { clickPlane: plane } : {})
+      endPhase(packet ? "restoreTemplate" : "extract", extraction)
       const edges = out?.outer
       if (
         !out ||
@@ -2611,6 +3422,10 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
         inner: (out.inner || []).filter(wbValidEdge),
         sizeMm: out.sizeMm || null,
       })
+      if (wb.auto.audit?.applied) {
+        setFeedback(fb, "请先撤销外框校正，再重新提取模板。", "warn")
+        return null
+      }
       if (wb.auto.modified && !window.confirm("替换手工修改过的自动线段？手绘线会保留，替换后可撤销。"))
         return null
       wbResetFocus()
@@ -2639,9 +3454,11 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       setFeedback(el("wbFeedback"), "当前无可重绘的源图，请重新拖入照片。", "warn")
       return
     }
+    const ticket = nextPhotoTicket()
+    importing = ticket
     try {
       var file = wb.sourceFile,
-        ticket = ++photoTicket
+        revision = editEpoch
       setFeedback(el("wbFeedback"), "正在重新标定…", "info")
       var wasm: Engine | undefined = await ensureWasm()
       var prep = await prepareFocal(file)
@@ -2649,8 +3466,16 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
         prep.bitmap?.close?.()
         throw new Error(prep.focalError)
       }
-      var out = await decodeAndAnalyze(file, wasm, prep.focalValue, prep.bitmap)
-      if (ticket !== photoTicket || file !== wb.sourceFile) {
+      var out = await decodeAndAnalyze(file, wasm, prep.focalValue, prep.bitmap, undefined, false, ticket)
+      if (
+        ticket !== photoTicket ||
+        file !== wb.sourceFile ||
+        revision !== editEpoch ||
+        wb.active.length ||
+        wb.drag
+      ) {
+        if (ticket === photoTicket)
+          setFeedback(el("wbFeedback"), "编辑已变化，保留当前线段，请结束编辑后重新标定。", "warn")
         out.bitmap?.close?.()
         return
       }
@@ -2659,7 +3484,14 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       if (!renderAnalysis(out, file, thickness, focal))
         setFeedback(el("wbFeedback"), "重新标定失败，保留原结果。", "warn")
     } catch (e) {
-      setFeedback(el("wbFeedback"), "重绘识别失败：" + (e instanceof Error ? e.message : String(e)), "error")
+      if (ticket === photoTicket)
+        setFeedback(
+          el("wbFeedback"),
+          "重绘识别失败：" + (e instanceof Error ? e.message : String(e)),
+          "error",
+        )
+    } finally {
+      if (importing === ticket) importing = 0
     }
   }
   function wbLoad(
@@ -2669,13 +3501,40 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     w: number,
     h: number,
     sourceFile?: File,
+    packet?: Packet,
   ) {
     // 同一张照片「重绘识别 / 调焦距复算」时保留手工标注、裁剪与图层开关；换照片才重置
     window.PlateStudio.invalidate()
     var sameFile = !!wb.H && !!sourceFile && sourceFile === wb.sourceFile
+    if (
+      sameFile &&
+      (wb.auto.audit?.applied || JSON.stringify(wb.res?.cameraProfile) !== JSON.stringify(res.cameraProfile))
+    ) {
+      if (
+        wb.auto.modified ||
+        wb.segments.outer.length ||
+        wb.segments.inner.length ||
+        wb.auto.audit?.checks.length
+      ) {
+        bitmap.close?.()
+        throw Error("镜头或外框校正已改变，请先保存项目并撤销校正或重新导入原图，以免混用不同坐标。")
+      }
+      sameFile = false
+    }
+    if (sameFile && wb.res?.printScale?.mode !== res.printScale?.mode) {
+      wb.history = []
+      wb.future = []
+      delete wb.auto.audit
+    }
     if (sameFile)
-      PlatePrintScale.rescale(wb, (res.printScale?.factor || 1) / (wb.res?.printScale?.factor || 1))
+      PlatePrintScale.rescale(
+        wb,
+        (res.printScale?.factor || 1) / (wb.res?.printScale?.factor || 1),
+        (res.printScale?.factorY ?? res.printScale?.factor ?? 1) /
+          (wb.res?.printScale?.factorY ?? wb.res?.printScale?.factor ?? 1),
+      )
     wb.res = res
+    if (!sameFile) delete wb.auto.audit
     wb.fileName = fileName || ""
     wb.imgW = w
     wb.imgH = h
@@ -2688,74 +3547,28 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     sctx.drawImage(bitmap || el("photoThumb"), 0, 0, w, h)
     wb.sourceCanvas = srcCanvas
     wb.H = planeH()
-    if (res.selfcal && res.selfcal.camera && res.selfcal.coefficients) {
+    if (res.cameraFit && res.cameraProfile) {
+      const { fx, fy, cx, cy, k1, k2, p1, p2 } = res.cameraProfile
+      wb.H = res.cameraFit.H
+      wb.cam = { fx, fy, cx, cy }
+      wb.dist = { k1, k2, p1, p2 }
+      el("wbStatusPill").textContent = "单靶 · 已应用相机预标定"
+    } else if (res.selfcal && res.selfcal.camera && res.selfcal.coefficients) {
       wb.cam = res.selfcal.camera
       wb.dist = res.selfcal.coefficients
       el("wbStatusPill").textContent = "摊平：D1 校正 · " + res.selfcal.model
     } else {
       wb.cam = null
       wb.dist = null
-      el("wbStatusPill").textContent = "摊平：原始单应（未自标定）"
+      el("wbStatusPill").textContent =
+        res.multitarget?.sheets.length === 1 ? "单靶透视已完成 · 未校正镜头" : "多靶透视已完成 · 未校正镜头"
     }
-    wb.imagePlaneBounds = null
-    wb.imageHull = null
-    if (wb.H) {
-      const Hi = inv3(wb.H)
-      if (Hi) {
-        // 原图边界在平面中的精确足迹：先逆畸变（若有 D1），再经 H⁻¹ 映射；
-        // 每边取 5 点以覆盖桶形/枕形畸变导致的弯曲边界，供放大镜安全区收缩使用
-        var border = []
-        for (var bi = 0; bi < 5; bi++) {
-          var t = bi / 4
-          border.push([t * w, 0], [w, t * h], [(1 - t) * w, h], [0, (1 - t) * h])
-        }
-        var cs = border
-          .map(function (pt): Pt {
-            var u = wbUndistortPx(pt[0], pt[1])
-            var z = Hi[2][0] * u[0] + Hi[2][1] * u[1] + Hi[2][2]
-            return [
-              (Hi[0][0] * u[0] + Hi[0][1] * u[1] + Hi[0][2]) / z,
-              (Hi[1][0] * u[0] + Hi[1][1] * u[1] + Hi[1][2]) / z,
-            ]
-          })
-          .filter(function (p) {
-            return isFinite(p[0]) && isFinite(p[1])
-          })
-        if (cs.length >= 3) {
-          wb.imageHull = convexHull(cs)
-          wb.imagePlaneBounds = {
-            minX: Math.min.apply(
-              null,
-              cs.map(function (p) {
-                return p[0]
-              }),
-            ),
-            maxX: Math.max.apply(
-              null,
-              cs.map(function (p) {
-                return p[0]
-              }),
-            ),
-            minY: Math.min.apply(
-              null,
-              cs.map(function (p) {
-                return p[1]
-              }),
-            ),
-            maxY: Math.max.apply(
-              null,
-              cs.map(function (p) {
-                return p[1]
-              }),
-            ),
-          }
-        }
-      }
-    }
+    Object.assign(wb, imageFootprint(wb.H, w, h, wb.cam, wb.dist))
     wb.sheets = buildSheets(res)
     var factor = res.printScale?.factor || 1
     wb.nominalView = null
-    if (factor !== 1) {
+    const factorY = res.printScale?.factorY ?? factor
+    if (factor !== 1 || factorY !== 1) {
       wb.nominalView = {
         res,
         H: wb.H,
@@ -2765,13 +3578,16 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
         imagePlaneBounds: wb.imagePlaneBounds,
         sheets: wb.sheets,
       }
-      wb.H = PlatePrintScale.transform(wb.H!, factor)
-      var scalePoint = ([x, y]: Pt): Pt => [x * factor, y * factor]
+      wb.H = PlatePrintScale.transform(wb.H!, factor, factorY)
+      var scalePoint = ([x, y]: Pt): Pt => [x * factor, y * factorY]
       wb.sheets = wb.sheets.map((s) => s.map(scalePoint))
       if (wb.imageHull) wb.imageHull = wb.imageHull.map(scalePoint)
       if (wb.imagePlaneBounds)
         wb.imagePlaneBounds = Object.fromEntries(
-          Object.entries(wb.imagePlaneBounds).map(([key, v]) => [key, v * factor]),
+          Object.entries(wb.imagePlaneBounds).map(([key, v]) => [
+            key,
+            v * (key.endsWith("Y") ? factorY : factor),
+          ]),
         ) as Bounds
     }
     const allPts: Pt[] = []
@@ -2781,6 +3597,16 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       })
     })
     wb.hull = convexHull(allPts)
+    baseView = wb.H
+      ? {
+          H: wb.H,
+          sheets: wb.sheets,
+          imageHull: wb.imageHull,
+          bounds: wb.imagePlaneBounds,
+          nominal: wb.nominalView,
+        }
+      : null
+    delete res.correction
     if (!sameFile) {
       wb.segments = { outer: [], inner: [] }
       wb.active = []
@@ -2804,7 +3630,28 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     var gl = wb.gl
     if (!gl) return
     gl.bindTexture(gl.TEXTURE_2D, wb.tex)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas)
+    const upload = beginPhase()
+    // JPEG：复用原始画布读出的 sRGB RGBA，避免从第二张画布再次转换。
+    const pixels = packet?.uploadPixels
+    if (packet) delete packet.uploadPixels
+    if (pixels && pixels.byteLength === w * h * 4) {
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        w,
+        h,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength),
+      )
+      // Worker 独占移交的缓冲在上传后不再使用，支持 transfer 的浏览器可主动释放。
+      const buffer = pixels.buffer
+      if (buffer instanceof ArrayBuffer && "transfer" in buffer && typeof buffer.transfer === "function")
+        buffer.transfer(0)
+    } else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, srcCanvas)
+    endPhase("upload", upload)
     if (bitmap && typeof bitmap.close === "function") bitmap.close()
     wbResize()
     wbFit(sameFile)
@@ -2813,7 +3660,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     if (sameFile && wb.auto.modified) {
       setFeedback(el("wbFeedback"), "已重新摊平，保留已编辑线段。若需替换，请执行自动提取。", "info")
       wbSync()
-    } else if (wbAutoExtract()) wbFit(true)
+    } else if (wbRecognize(null, packet)) wbFit(true)
   }
 
   function renderAnalysis(
@@ -2857,9 +3704,18 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       wb.auto = { outer: [], inner: [], sizeMm: null }
       if (el("resultDetails")) el("resultDetails").open = false
     }
+    const previousArgs = wb.lastSummaryArgs,
+      previousSummary = wb.lastSummary
     wb.lastSummaryArgs = { res: res, elapsed: elapsed, selected: state.selected, thickness: thickness }
     wb.lastSummary = null
-    wbLoad(res, out.bitmap, file.name, w, h, file)
+    try {
+      wbLoad(res, out.bitmap, file.name, w, h, file, out.packet)
+      delete out.packet
+    } catch (error) {
+      wb.lastSummaryArgs = previousArgs
+      wb.lastSummary = previousSummary
+      throw error
+    }
     if (!wb.lastSummary) {
       wb.lastSummary = formatResultSummary(res, elapsed, state.selected, thickness)
       renderPhotoMessages(wb.lastSummary)
@@ -2868,7 +3724,17 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     return true
   }
   function clearWorkbench() {
-    photoTicket++
+    nextPhotoTicket()
+    baseView = null
+    currentModel = outerModel({})
+    lineList = []
+    draftShape = null
+    activePhoto = null
+    // 常驻 details 的回调会通过核对表闭包持有源画布和对应的细栅格。
+    el("dimensionCheck").ontoggle = null
+    el("dimensionPanel").replaceChildren()
+    el("outlineMount").replaceChildren()
+    previewScale = selectedPair = null
     wbResetFocus()
     window.PlateStudio.invalidate()
     if (pointerFrame) cancelAnimationFrame(pointerFrame)
@@ -2926,8 +3792,21 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     delete el("photoFeedback").dataset.completed
     el("dropzone").focus({ preventScroll: true })
   }
+  let editEpoch = 0,
+    importing = 0
+  let photoScan = new AbortController()
+  function nextPhotoTicket() {
+    photoScan.abort()
+    photoScan = new AbortController()
+    cancelTemplate()
+    importing = 0
+    return ++photoTicket
+  }
   var photoTicket = 0
-  async function analyzePhotoFile(file: File, opts?: { keepBatch?: boolean }) {
+  async function analyzePhotoFile(
+    file: File,
+    opts?: { keepBatch?: boolean; profile?: CameraProfile | null },
+  ) {
     opts = opts || {}
     var fb = el("photoFeedback")
     if (!file) return
@@ -2946,14 +3825,17 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       setFeedback(fb, "请先修正高级参数中的标靶厚度：" + thickness.error, "error")
       return
     }
-    var ticket = ++photoTicket
+    var ticket = nextPhotoTicket()
+    importing = ticket
     var url = URL.createObjectURL(file)
     try {
       setFeedback(fb, "正在加载照片并初始化 WASM…", "info")
       renderWasmLoading()
       var wasm: Engine | undefined = await ensureWasm()
       renderWasmReady(wasm.version)
+      const decoding = beginPhase()
       var prep = await prepareFocal(file)
+      endPhase("decode", decoding)
       if (ticket !== photoTicket) {
         prep.bitmap?.close?.()
         return
@@ -2973,7 +3855,11 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       await new Promise(function (r) {
         setTimeout(r, 30)
       })
-      var out = await decodeAndAnalyze(file, wasm, prep.focalValue, prep.bitmap)
+      if (ticket !== photoTicket) {
+        prep.bitmap?.close?.()
+        return
+      }
+      var out = await decodeAndAnalyze(file, wasm, prep.focalValue, prep.bitmap, opts.profile, false, ticket)
       if (ticket !== photoTicket) {
         out.bitmap?.close?.()
         return
@@ -2986,6 +3872,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       if (!wasm) renderWasmFailed(e)
       throw e
     } finally {
+      if (importing === ticket) importing = 0
       setTimeout(function () {
         URL.revokeObjectURL(url)
       }, 15000)
@@ -2993,6 +3880,20 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
   }
 
   function init() {
+    el("batchReview").addEventListener("plate-reset", nextPhotoTicket)
+    el("batchReview").addEventListener("plate-cancel", nextPhotoTicket)
+    initCameraPanel(analyzeBoard)
+    document.addEventListener("plate-camera-change", () => {
+      if (wb.H)
+        setFeedback(el("wbFeedback"), "镜头配置已切换。当前图仍沿用上次标定，请重新标定或重新导入。", "warn")
+    })
+    el("dimensionCheck").addEventListener("toggle", () => {
+      previewScale = selectedPair = null
+      draftShape = null
+      markedGap = null
+      if (wb.H) renderEditor()
+      wbRender()
+    })
     loadSaved()
     document.querySelectorAll<HTMLInputElement>('input[name="paperFmt"]').forEach(function (r) {
       r.checked = r.value === state.selected
@@ -3077,10 +3978,12 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
           wb.res.printScale.note + " · 比例 ×" + wb.res.printScale.factor.toFixed(5)
     }
     el("printMode").addEventListener("change", scaleChanged)
+    el("printedSpanY").addEventListener("input", scaleChanged)
     el("printedSpan").addEventListener("input", scaleChanged)
     review = window.createPlateReview({
       wb,
       clearWorkbench,
+      baseProjection: () => baseView?.H ?? wb.H,
       analyzePhotoFile,
       wbSync,
       wbFit,
@@ -3130,6 +4033,12 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
         setFeedback(el("photoFeedback"), "正在处理图片，请先取消或等待批次完成。", "warn")
         return
       }
+      if (
+        !wb.sourceFile &&
+        review.hasProjectRows() &&
+        !window.confirm("导入照片会替换当前项目批次，未恢复的原片和编辑不会转入新批次。是否继续？")
+      )
+        return
       var job = list.length === 1 ? review.openSingle(list[0]) : review.start(list)
       Promise.resolve(job).catch(function (e) {
         setFeedback(el("photoFeedback"), e.message || String(e), "error")
@@ -3189,7 +4098,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
       btn.setAttribute("aria-pressed", wb.showLengths ? "true" : "false")
       wbRender()
     })
-    el("wbAutoExtractBtn").addEventListener("click", wbAutoExtract)
+    el("wbAutoExtractBtn").addEventListener("click", requestExtraction)
     el("wbDxfBtn").addEventListener("click", wbExportDXF)
     el("wbExportAllBtn").addEventListener("click", wbExportAll)
     el("wbLayerOuterBtn").addEventListener("click", function () {
@@ -3327,6 +4236,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
         return
       }
       if (e.button !== 0) return
+      if (wb.tool === "browse" && focusEdge(p)) return
       if (wb.tool === "browse") {
         wb.drag = { kind: "pan", px: px, center: [...wb.viewCenter] }
         gc.style.cursor = "grabbing"
@@ -3517,6 +4427,7 @@ import { initScan, scanFrame, scanStats } from "./scan.ts"
     })
     window.PlateWorkbench = {
       scanStats,
+      templateStats,
       state: wb,
       load: wbLoad,
       fit: wbFit,

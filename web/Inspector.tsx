@@ -76,23 +76,11 @@ function PhotoImport() {
             <p id="precisionSummary" aria-live="polite" />
             <details id="dimensionCheck" hidden className="rounded-lg border p-3">
               <summary className="flex items-center justify-between text-sm font-medium">
-                实测长宽核对
+                几何尺寸与校正
                 <ChevronDown className="fold-icon size-4" aria-hidden="true" />
               </summary>
-              <FieldGroup className="mt-3 gap-3">
-                <FieldDescription>按外接矩形核对，灰字是识别尺寸。仅本次会话有效。</FieldDescription>
-                <div className="grid grid-cols-2 gap-2">
-                  <Field>
-                    <FieldLabel htmlFor="verifiedLong">实测长边 mm</FieldLabel>
-                    <Input id="verifiedLong" type="number" inputMode="decimal" min="0" step="any" />
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor="verifiedShort">实测短边 mm</FieldLabel>
-                    <Input id="verifiedShort" type="number" inputMode="decimal" min="0" step="any" />
-                  </Field>
-                </div>
-                <output role="status" id="verifiedDelta" className="feedback" />
-              </FieldGroup>
+              <div id="dimensionPanel" />
+              <div id="outlineMount" className="mt-3 flex flex-col gap-3" />
             </details>
             <details id="resultDetails">
               <summary>

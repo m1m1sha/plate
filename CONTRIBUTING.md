@@ -40,3 +40,10 @@ npm --prefix web run e2e
 - 每个 PR 聚焦一个问题。提交标题采用 `fix: 修复单图关闭后重新导入`、`feat: 增加线段修剪` 等格式。说明实际验证结果以及跳过项和原因。
 
 除另有明确约定，向本项目贡献的原创代码按 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可证提供，由使用者任选其一。第三方材料保留原许可。
+
+## 公开源码清单
+新增、移除或改名公开文件时同步更新 `scripts/data/source-files.json`，不要将本机原片或私有评估目录加入清单。角色是维护分类，不代表可单独删除。
+- `node scripts/data/check-source.mjs`：核对工作树（包含未忽略的新文件），无需 npm 安装。
+- `node scripts/data/check-source.mjs --standalone`：在刚解压的纯源码根目录执行，不调用 Git，不需要 npm 依赖。保留点文件；额外目录（包括 `.git`、依赖、构建产物）、链接、空文件和缺件都会失败。核对的是路径和类型，不证明来源或文件内容真实。
+- `node scripts/data/check-source.mjs --index`：核对 Git 索引路径及与工作树的未暂存差异，仅检查不写入。
+- `node scripts/data/check-source.mjs --zip`：双构建后检查四个 ZIP 条目与构建目录字节一致，不代替独立源码构建或内容审查。

@@ -1,4 +1,5 @@
 // 用户目标只用于复核排序；不改变 Rust 工程基准、原始观测和几何解。
+import { outerModel } from "./outer-model.ts"
 import { PlateUncertainty, type Drawing, type Observation } from "./uncertainty.ts"
 export const PlatePrecision = (function (root: typeof globalThis) {
   "use strict"
@@ -22,16 +23,7 @@ export const PlatePrecision = (function (root: typeof globalThis) {
     return true
   }
   function closed(wb: Drawing) {
-    const ring = wb.auto?.outer || []
-    return (
-      (ring.length >= 3 &&
-        ring.every((e, i) => {
-          const a = e[1],
-            b = ring[(i + 1) % ring.length][0]
-          return Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.1
-        })) ||
-      !!wb.segments?.outer?.some((s) => s.closed && s.points.length >= 3)
-    )
+    return outerModel(wb).complete
   }
   // 对未取整的估值分级，显示取整不能反过来影响颜色。
   function headline(n: number | null | undefined) {
@@ -67,7 +59,8 @@ export const PlatePrecision = (function (root: typeof globalThis) {
       reasons: string[] = []
     const invalid = !res || res.ok === false || res.layout_error || res.multitarget_error
     const mismatch = sc?.mismatch_suspected || res?.mismatch_assessment?.block_mm_output
-    const residual = sc?.residual_warning || (sc?.rms_px ?? 0) > 0.25
+    const corrected = res?.correction?.some((k) => Math.abs(k - 1) > 1e-9)
+    const residual = (res?.cameraFit?.rms ?? 0) > 0.25 || sc?.residual_warning || (sc?.rms_px ?? 0) > 0.25
     const ambiguous = res?.paper?.ambiguous || scale?.classification === "ambiguous"
     const blocked = invalid || mismatch || !complete || ambiguous
     const factor = scale?.factor ?? 1
@@ -82,7 +75,17 @@ export const PlatePrecision = (function (root: typeof globalThis) {
     const n = gate?.estimated_max_err_mm
     const single = gate?.single_sheet === true
     const nominal = single && n != null && Number.isFinite(n) && n > 0
-    const estimate = !blocked && !residual && !scale?.approximate && factor === 1 && nominal ? n : null
+    const estimate =
+      !corrected &&
+      !res?.cameraFit &&
+      !scale?.factorY &&
+      !blocked &&
+      !residual &&
+      !scale?.approximate &&
+      factor === 1 &&
+      nominal
+        ? n
+        : null
     const over = estimate !== null && estimate > target,
       near = estimate === target
     if (gate?.suggest_multi_target) {
@@ -95,7 +98,19 @@ export const PlatePrecision = (function (root: typeof globalThis) {
       detail = "",
       label = "",
       scaleDelta = null
-    if (res && estimate === null && !blocked && validScale) {
+    if (corrected) reasons.unshift("已按外框实测校正，请另选独立边核对")
+    else if (res?.cameraFit)
+      reasons.unshift(`镜头预标定 · 单靶 RMS ${res.cameraFit.rms.toFixed(3)} px，需独立核对`)
+    else if (scale?.factorY) reasons.unshift("已按实测双轴定标，需独立核对")
+    if (
+      !corrected &&
+      !res?.cameraFit &&
+      !scale?.factorY &&
+      res &&
+      estimate === null &&
+      !blocked &&
+      validScale
+    ) {
       if (nominal && (!scale?.approximate || spread !== null)) {
         // 原模型在名义毫米平面计算；只换算同一几何偏差的单位，不将未知打印误差当成零。
         reference = n * factor
@@ -161,57 +176,6 @@ export const PlatePrecision = (function (root: typeof globalThis) {
       caution,
     }
   }
-  // 独立实测只校验当前外接矩形，不参与拟合或改写目标。按 File 对象隔离，切项目不继承。
-  const checks = new WeakMap<File, string[]>()
-  function renderChecks(file: File | null, geometry: Drawing) {
-    const host = document.getElementById("dimensionCheck")
-    if (!host) return
-    const span = geometry?.auto?.sizeMm
-    host.hidden =
-      !file ||
-      !closed(geometry) ||
-      !Array.isArray(span) ||
-      span.length !== 2 ||
-      !span.every((n) => Number.isFinite(n) && n > 0)
-    if (host.hidden || !file || !span) return
-    const fields = ["verifiedLong", "verifiedShort"].map(
-      (id) => document.getElementById(id) as HTMLInputElement,
-    )
-    const output = document.getElementById("verifiedDelta")!,
-      values = checks.get(file) || ["", ""]
-    const dimensions = span.slice().sort((a, b) => b - a)
-    const compare = () => {
-      const delta: number[] = []
-      let invalid = false
-      fields.forEach((input, i) => {
-        const empty = !input.value && !input.validity.badInput
-        const bad = !empty && (!Number.isFinite(input.valueAsNumber) || input.valueAsNumber <= 0)
-        input.setAttribute("aria-invalid", String(bad))
-        invalid ||= bad
-        if (!empty && !bad) delta.push(Math.abs(dimensions[i] - input.valueAsNumber))
-      })
-      checks.set(
-        file,
-        fields.map((input) => input.value),
-      )
-      const max = Math.max(...delta)
-      const inconsistent = fields[0].valueAsNumber < fields[1].valueAsNumber
-      output.textContent = invalid
-        ? "请填写正数毫米值"
-        : inconsistent
-          ? "长边应不小于短边，请核对输入顺序"
-          : !delta.length
-            ? "输入独立测量的长边或短边，仅核对已填尺寸，不参与定标。"
-            : `已核对 ${delta.length} 项 · 最大绝对偏差 ${max.toFixed(3)} mm · ${max > target ? "超过目标" : "已核对项在目标内"}，不代表全板`
-      output.classList.toggle("error", invalid || inconsistent || (delta.length > 0 && max > target))
-    }
-    fields.forEach((input, i) => {
-      input.placeholder = dimensions[i].toFixed(2)
-      input.value = values[i]
-      input.oninput = compare
-    })
-    compare()
-  }
   function bind(refresh: () => void) {
     const input = document.getElementById("toleranceMm") as HTMLInputElement,
       hint = document.getElementById("toleranceHint")!
@@ -221,7 +185,7 @@ export const PlatePrecision = (function (root: typeof globalThis) {
       input.setAttribute("aria-invalid", "false")
       buttons.forEach((b) => b.setAttribute("aria-pressed", String(Number(b.dataset.tolerance) === target)))
     }
-    function commit() {
+    function commit(event: Event) {
       const n = input.valueAsNumber
       if (!valid(n)) {
         input.setAttribute("aria-invalid", "true")
@@ -230,6 +194,7 @@ export const PlatePrecision = (function (root: typeof globalThis) {
       }
       const changed = n !== target
       set(n)
+      if (event.isTrusted) input.dispatchEvent(new Event("plate-target-chosen"))
       sync()
       if (changed) refresh()
     }
@@ -238,9 +203,9 @@ export const PlatePrecision = (function (root: typeof globalThis) {
     input.addEventListener("input", commit)
     input.addEventListener("change", commit)
     buttons.forEach((b) =>
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (event) => {
         input.value = b.dataset.tolerance ?? ""
-        commit()
+        commit(event)
       }),
     )
   }
@@ -250,7 +215,6 @@ export const PlatePrecision = (function (root: typeof globalThis) {
     closed,
     set,
     bind,
-    renderChecks,
     get target() {
       return target
     },

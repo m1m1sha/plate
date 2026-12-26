@@ -13,6 +13,7 @@ export type Drawing = {
   dist?: Distortion | null
 }
 export type Scale = {
+  factorY?: number
   mode: string
   factor: number
   note: string
@@ -36,6 +37,9 @@ export type Solution = {
   rms_px: number
 }
 export type Observation = {
+  correction?: XY
+  cameraFit?: { rms: number }
+  cameraProfile?: import("./camera.ts").CameraProfile
   ok?: boolean
   layout_error?: string | null
   multitarget_error?: string | null
