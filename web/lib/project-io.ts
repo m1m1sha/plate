@@ -38,7 +38,7 @@ export const PlateProject = (function () {
     Array.isArray(v) && v.length === 2 && v.every((n) => num(n))
   const list = (v: unknown, max: number): v is unknown[] => Array.isArray(v) && v.length <= max
   const cols =
-    "index group primary excluded edited saved state settings snapshot frame res sheets H cam dist imgW imgH fusion fusionPlan plan plans transform transforms registration controlPoints anchors pairs alignment manualTransform manualPairs replacements".split(
+    "index group primary excluded edited saved state settings sheetDraft sheetCopy isolatedCopy snapshot frame res sheets H cam dist imgW imgH fusion fusionPlan plan plans transform transforms registration controlPoints anchors pairs alignment manualTransform manualPairs replacements".split(
       " ",
     )
   const forbidden = new Set(["__proto__", "prototype", "constructor", "toJSON"])
@@ -213,6 +213,79 @@ export const PlateProject = (function () {
             "ready",
           ].includes(r.state),
       )
+    if ("isolatedCopy" in r) check(r.isolatedCopy === true, "副本隔离标记无效")
+    if (r.sheetCopy !== undefined) r.isolatedCopy = true
+    if ("sheetDraft" in r) {
+      const draft = r.sheetDraft
+      check(
+        record(draft) &&
+          Object.keys(draft).length === 4 &&
+          draft.version === 1 &&
+          draft.applied === false &&
+          (draft.format === "A3" || draft.format === "A4") &&
+          list(draft.sheets, 5) &&
+          draft.sheets.length >= 2,
+        "逐纸记录版本、版式或状态无效",
+      )
+      const [w, h] = draft.format === "A4" ? [150, 235] : [197, 300],
+        roles = new Set<string>()
+      for (const s of draft.sheets) {
+        check(
+          record(s) &&
+            Object.keys(s).length === 3 &&
+            typeof s.role === "string" &&
+            ["TL", "TR", "BL", "BR", "C"].includes(s.role) &&
+            !roles.has(s.role) &&
+            num(s.xMm, 1000) &&
+            num(s.yMm, 1000) &&
+            s.xMm >= 1 &&
+            s.yMm >= 1 &&
+            Math.abs(s.yMm / h / (s.xMm / w) - 1) <= 0.1,
+          "逐纸记录编号重复或中心距无效",
+        )
+        roles.add(s.role)
+      }
+    }
+    if ("sheetCopy" in r) {
+      const v = r.sheetCopy
+      check(
+        record(v) &&
+          Object.keys(v).length === 4 &&
+          v.version === 1 &&
+          v.width === r.imgW &&
+          v.height === r.imgH &&
+          typeof v.width === "number" &&
+          typeof v.height === "number" &&
+          Number.isInteger(v.width) &&
+          Number.isInteger(v.height) &&
+          v.width > 0 &&
+          v.height > 0 &&
+          r.sheetDraft &&
+          r.snapshot &&
+          list(v.lines, 4) &&
+          v.lines.length >= 2,
+        "校正副本需要原图尺寸、图纸和核对线",
+      )
+      const { width, height } = v
+      for (const line of v.lines) {
+        check(
+          record(line) &&
+            Object.keys(line).length === 4 &&
+            point(line.a) &&
+            point(line.b) &&
+            point(line.radii) &&
+            line.radii.every((n) => n >= 1) &&
+            num(line.mm) &&
+            line.mm >= 0.001,
+          "副本核对线无效",
+        )
+        check(
+          [line.a, line.b].every(([x, y]) => x >= 0 && x < width && y >= 0 && y < height) &&
+            Math.hypot(line.a[0] - line.b[0], line.a[1] - line.b[1]) >= 3,
+          "副本核对点越界或重合",
+        )
+      }
+    }
     if (r.snapshot != null) geometry(r.snapshot)
     if (r.settings != null) {
       const s = r.settings

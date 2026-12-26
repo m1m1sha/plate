@@ -83,7 +83,7 @@ function Calibration() {
               step="any"
               placeholder="量取中心到中心"
             />
-            <FieldLabel htmlFor="printedSpanY">左侧上下角标中心距（mm，可选）</FieldLabel>
+            <FieldLabel htmlFor="printedSpanY">左侧上下角标中心距（mm，横纵偏差不同时请填写）</FieldLabel>
             <Input
               type="number"
               id="printedSpanY"
@@ -286,10 +286,141 @@ export function Workbench() {
                 —
               </Badge>
             </div>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+              <p className="min-w-0 flex-1 basis-48" id="quickGuide" role="status" />
+              <Button type="button" variant="outline" size="sm" id="quickReviewBtn">
+                核对尺寸
+              </Button>
+            </div>
+            <details hidden id="sheetCheck" className="collapsible">
+              <summary>
+                核对打印比例 · 多张标靶
+                <ChevronDown className="ml-auto" aria-hidden="true" />
+              </summary>
+              <div className="flex flex-col gap-3 p-3 text-sm">
+                <p>
+                  按纸上编号找标靶，先把纸上的文字转正。横向量上排两个黑码的中心距，纵向量左侧两个黑码的中心距。不要量纸边。
+                </p>
+                <p className="text-muted-foreground">
+                  要保留纸距，先点「记住本图纸距」，再保存项目。未记住的修改切图后会丢失。不会自动改图。
+                </p>
+                <div className="grid gap-3" id="sheetRows" />
+                <details id="checkLines" className="rounded-lg border p-3">
+                  <summary className="cursor-pointer font-medium">用尺量的长度核对（可选）</summary>
+                  <p className="my-2">
+                    在原片上点一条长边的两端，再填实际长度。建议横、纵各一条，不要点标靶。点位误差会影响结果。
+                  </p>
+                  <canvas
+                    id="linePhoto"
+                    className="block h-auto w-full cursor-crosshair"
+                    aria-label="原照片，依次点选两个核对端点"
+                  />
+                  <div className="my-2 flex flex-wrap items-center gap-2">
+                    <Button id="undoCheckBtn" type="button" size="sm" variant="outline">
+                      撤回一点
+                    </Button>
+                    <span role="status" id="linePrompt" />
+                  </div>
+                  <details id="lineFine" hidden className="rounded-md border p-2">
+                    <summary className="cursor-pointer font-medium">放大微调端点</summary>
+                    <div className="my-2 flex flex-wrap gap-2">
+                      <NativeSelect id="finePoint" aria-label="选择核对端点" />
+                      <NativeSelect id="fineScale" defaultValue="8" aria-label="放大倍率">
+                        {[4, 8, 16].map((n) => (
+                          <NativeSelectOption key={n} value={String(n)}>
+                            {n}×
+                          </NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                      <Button type="button" id="fineRestoreBtn" variant="outline" size="sm">
+                        恢复初选
+                      </Button>
+                    </div>
+                    <canvas
+                      id="fineCanvas"
+                      tabIndex={0}
+                      aria-label="原片放大，点击定位或使用方向键调整"
+                      className="block h-auto w-full max-w-80 cursor-crosshair bg-muted focus-visible:ring-2"
+                    />
+                    <p>点放大图调整十字中心，或用方向键移动 1 个原片像素。按住 Shift 每次移动 0.1 像素。</p>
+                    <p id="finePosition" role="status" className="text-muted-foreground" />
+                  </details>
+                  <div id="lineLengths" className="grid gap-2" />
+                </details>
+                <p role="status" id="sheetStatus" />
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" id="rememberSheetBtn" variant="outline" disabled>
+                    记住本图纸距
+                  </Button>
+                  <Button type="button" id="forgetSheetBtn" variant="ghost" hidden>
+                    移除记录
+                  </Button>
+                </div>
+                <p id="memorySheetStatus" role="status" />
+                <Button type="button" id="sheetPreviewBtn" disabled>
+                  预览横纵变化
+                </Button>
+                <div id="sheetPreview" hidden className="rounded-lg border p-3 text-sm">
+                  <p id="sheetVerdict" role="status" className="font-medium" />
+                  <Button id="sheetNextBtn" type="button" size="sm" className="mt-2" hidden />
+                  <div id="sheetCopy" hidden className="mt-2">
+                    <Button id="sheetCopyBtn" type="button" size="sm">
+                      生成校正副本
+                    </Button>
+                    <Button id="sheetCopyDxfBtn" type="button" size="sm" hidden>
+                      导出校正 DXF
+                    </Button>
+                    <Button type="button" id="sheetCopyProjectBtn" variant="outline" size="sm" hidden>
+                      另存本图校正项目
+                    </Button>
+                    <p id="sheetCopyStatus" role="status" />
+                  </div>
+                  <details id="sheetPair" hidden className="mt-2">
+                    <summary className="cursor-pointer">对比整幅摊平图</summary>
+                    <p className="my-2">
+                      同一原片、同一比例。只比较纸距，不含镜头校正。叠加线仅供对照，不会改图。
+                    </p>
+                    <p role="status" id="pairState" />
+                    <div id="pairView" hidden>
+                      <Button type="button" id="pairCadBtn" variant="outline" size="sm" aria-pressed="false">
+                        叠加图纸
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        id="pairRevertBtn"
+                        aria-controls="pairAfter"
+                      >
+                        撤回右图预览
+                      </Button>
+                      <p id="pairCadNote" className="text-sm" role="status" />
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        <figure>
+                          <figcaption>标称纸距</figcaption>
+                          <canvas id="pairBefore" className="w-full h-auto bg-muted" />
+                        </figure>
+                        <figure>
+                          <figcaption id="pairCaption">实测纸距预览</figcaption>
+                          <canvas id="pairAfter" className="w-full h-auto bg-muted" />
+                        </figure>
+                      </div>
+                    </div>
+                  </details>
+                  <details id="sheetNumbers" className="mt-2">
+                    <summary className="cursor-pointer">查看计算明细</summary>
+                    <p id="sheetBreakdown" className="mt-2 whitespace-pre-line" />
+                  </details>
+                </div>
+                <Button type="button" variant="outline" id="sheetDraftBtn" disabled>
+                  下载核对记录
+                </Button>
+              </div>
+            </details>
             <div className="wb-head-actions">
               <Button id="wbAutoExtractBtn" type="button" size="sm">
                 <ScanLine data-icon="inline-start" />
-                自动识别模板
+                重新识别轮廓
               </Button>
               <Button id="wbRedetectTopBtn" type="button" size="sm" variant="outline">
                 <RefreshCw data-icon="inline-start" />
@@ -302,11 +433,11 @@ export function Workbench() {
               <ButtonGroup aria-label="图纸导出">
                 <Button id="wbDxfBtn" type="button" size="sm" variant="outline">
                   <FileDown data-icon="inline-start" />
-                  DXF
+                  导出 DXF
                 </Button>
                 <Button id="wbPngBtn" type="button" size="sm" variant="outline">
                   <FileImage data-icon="inline-start" />
-                  PNG
+                  导出 PNG
                 </Button>
                 <Button id="wbExportAllBtn" type="button" size="sm" variant="outline">
                   <Download data-icon="inline-start" />
@@ -330,10 +461,24 @@ export function Workbench() {
               </Button>
               <Button id="fusionOpen" type="button" size="sm" variant="secondary" aria-controls="fusionPanel">
                 <Layers data-icon="inline-start" />
-                当前组多图融合
+                精确测量 · 当前组多图融合
+              </Button>
+              <Button
+                type="button"
+                id="copyOpen"
+                variant="secondary"
+                size="sm"
+                aria-controls="fusionPanel"
+                hidden
+              >
+                高清复制 · 多图去靶
+              </Button>
+              <Button type="button" id="bareOpen" size="sm" variant="secondary" aria-controls="fusionPanel">
+                固定机位无靶补拍
               </Button>
             </div>
-            <section id="fusionPanel" hidden aria-label="当前组多图融合" />
+            <p id="photoGuide" className="text-sm text-muted-foreground" role="status" />
+            <section id="fusionPanel" hidden aria-label="多图精测与高清复制" />
             <Calibration />
             <CardDescription id="wbHint">
               滚轮缩放 · 空格拖动平移 · <Kbd>Esc</Kbd> 收段 · 按住 <Kbd>B</Kbd> 对比底图

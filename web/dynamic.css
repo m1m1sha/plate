@@ -293,3 +293,22 @@
     height: auto;
   }
 }
+#copyAssist > select {
+  max-width: 100%;
+}
+#copyActions label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 640px) {
+  #copyAssist .fusion-pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #fusionPanel button {
+    white-space: normal;
+    height: auto;
+    min-height: 36px;
+    max-width: 100%;
+  }
+}

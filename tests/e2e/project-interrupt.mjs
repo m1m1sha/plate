@@ -166,6 +166,10 @@ export async function projectInterrupt(browser, url) {
         before.rows.map((r) => r.primary),
       );
     };
+    assert.match(
+      await page.evaluate(() => PlateStudio.projectionConflict()),
+      /恢复尚未完成/,
+    );
     const interrupted = await verify("B", 3);
     await compareMeta(interrupted, b);
     const copy = await download(page, "#projectSave", ".plate");
@@ -232,6 +236,10 @@ export async function projectInterrupt(browser, url) {
       await page.evaluate(() => PlateWorkbench.state.fileName),
       "B-1.png",
     );
+    assert.match(
+      await page.evaluate(() => PlateStudio.projectionConflict()),
+      /融合关系/,
+    );
     assert.deepEqual((await save()).meta.tools, edited.meta.tools);
     await open({ ...b, buffer: copy });
     await idle();
@@ -244,6 +252,10 @@ export async function projectInterrupt(browser, url) {
       delete window.late;
     });
     await verify("C", 1);
+    assert.equal(
+      await page.evaluate(() => PlateStudio.projectionConflict()),
+      null,
+    );
     assert.equal(await page.inputValue("#toleranceMm"), "3");
     await open(bad);
     await idle();

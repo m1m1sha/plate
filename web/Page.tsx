@@ -129,8 +129,8 @@ function Page({ version }: { version: string }) {
       </header>
       <main className="page">
         <section className="intro">
-          <h2>从样板照片生成图纸</h2>
-          <p>导入带标靶的照片，核对摊平后的轮廓与内线，再导出 DXF 或 PNG。</p>
+          <h2>快速测量</h2>
+          <p>把标靶平贴在样板上，拍全样板和四个角标。选一张照片，自动摊平并识别轮廓。</p>
         </section>
         <div className="shell">
           <aside id="batchReview" hidden aria-label="批量复核" />

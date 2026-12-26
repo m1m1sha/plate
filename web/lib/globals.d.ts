@@ -46,5 +46,6 @@ declare var wasm_bindgen: {
   (options: { module_or_path: WebAssembly.Module }): Promise<unknown>
   analyze_gray(data: Uint8Array, w: number, h: number, f?: number | null): string
   analyze_rgba(data: Uint8ClampedArray | Uint8Array, w: number, h: number, f?: number | null): string
+  preview_sheet_xy?(input: string): string
   plate_wasm_version(): string
 }

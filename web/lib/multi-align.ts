@@ -50,6 +50,7 @@ export const PlateAlign = (function (root) {
     signal?: AbortSignal
     progress?: (text: string) => void
     qualityOnly?: boolean
+    paperPreview?: boolean
   }
   interface Match {
     ok: boolean
@@ -165,7 +166,14 @@ export const PlateAlign = (function (root) {
   }
   async function analyze(
     rows: Photo[],
-    { anchors = {}, tolerance = 2, signal, progress = () => {}, qualityOnly = false }: Options = {},
+    {
+      anchors = {},
+      tolerance = 2,
+      signal,
+      progress = () => {},
+      qualityOnly = false,
+      paperPreview = false,
+    }: Options = {},
   ) {
     signal?.throwIfAborted()
     check(rows)
@@ -214,15 +222,53 @@ export const PlateAlign = (function (root) {
         if (m.ok) links.push({ a, b, pairs: m.pairs, method: "features" })
         else misses.push(`#${a + 1} ↔ #${b + 1}：${m.reason}`)
       }
+    function disconnected() {
+      const root = rows.find((r) => r.primary)!.index,
+        remaining = new Set(rows.map((r) => r.index)),
+        sets: string[] = []
+      const edges = links.map((l) => [l.a, l.b])
+      for (const r of rows) if (r.index !== root && anchors[r.index]?.length >= 3) edges.push([r.index, root])
+      while (remaining.size) {
+        const first = remaining.has(root) ? root : [...remaining][0],
+          part = new Set([first])
+        remaining.delete(first)
+        for (const a of part)
+          for (const [i, j] of edges) {
+            if (a !== i && a !== j) continue
+            const b = a === i ? j : i
+            if (remaining.delete(b)) part.add(b)
+          }
+        sets.push(
+          [...part]
+            .sort((a, b) => a - b)
+            .map((i) => `#${i + 1}`)
+            .join("、"),
+        )
+      }
+      return sets.length > 1
+        ? [`主图侧：${sets[0]}。未连通：${sets.slice(1).join("；")}。请补拍同时包含两侧板面细节的过渡照片`]
+        : []
+    }
     let graph
     try {
       graph = solve(rows, links, anchors, tolerance)
     } catch (e) {
+      const split = paperPreview ? disconnected() : []
       throw Error(
         [
-          e instanceof Error ? e.message : String(e),
+          ...(split.length ? split : [e instanceof Error ? e.message : String(e)]),
           ...misses.slice(0, 3),
-          "可补充人工点、增加重叠或改用固定靶。",
+          ...(paperPreview
+            ? [
+                rows
+                  .map((r) => {
+                    const d = descriptors.get(r.index)
+                    return `#${r.index + 1} ${d?.maskedBoard ? "框内" : "未限定外框"} ${d?.points.length ?? 0} 个特征点`
+                  })
+                  .join("，"),
+                "请检查外框是否误圈局部图案。可先勾选「框选板面纹理」再试，或在样板上选至少三对分散的同名点，不要点标靶或背景。",
+              ]
+            : ["可补充人工点、增加重叠或改用固定靶。"]),
         ].join("；"),
       )
     }

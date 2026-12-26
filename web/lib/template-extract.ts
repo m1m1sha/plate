@@ -64,6 +64,7 @@ export const PlateTemplateExtract = (function () {
     sizeMm: Point
   }
   interface TemplateOptions {
+    cleanMosaic?: boolean
     clickPlane?: Point
     orientationDeg?: number
     markerPolys?: Polygon[]
@@ -854,7 +855,7 @@ export const PlateTemplateExtract = (function () {
     return skip
   }
   // Four-connected component; follow its exterior grid edges, not its convex hull.
-  function contours(r: Masked, level: number, stride = 3) {
+  function contours(r: Masked, level: number, stride = 3, cleanMosaic = false) {
     const { w, h, gray, valid, skip } = r,
       W = Math.floor(w / stride),
       H = Math.floor(h / stride)
@@ -895,7 +896,7 @@ export const PlateTemplateExtract = (function () {
             q[n++] = k
           }
         }
-      if (n > map.length * 0.012 && n < map.length * 0.56) {
+      if (n > map.length * 0.012 && n < map.length * (cleanMosaic ? 0.96 : 0.56)) {
         const path: Polygon = []
         let pos = i,
           dir = 0
@@ -1089,10 +1090,10 @@ export const PlateTemplateExtract = (function () {
     }
     return p
   }
-  function select(r: Masked, seed?: Point) {
+  function select(r: Masked, seed?: Point, cleanMosaic = false) {
     const out = []
     for (const level of [2, 7, 11, 14, 85, 105, 140, 180, 205])
-      for (const c of contours(r, level)) {
+      for (const c of contours(r, level, 3, cleanMosaic)) {
         if (c.poly.length > 24 || c.poly.length < 3) continue
         const p = cleanOutline(c.poly, r)
         if (!simple(p) || (seed && !inside(seed, p))) continue
@@ -1402,7 +1403,7 @@ export const PlateTemplateExtract = (function () {
       rectify({ ...wb, data, bounds: b, mmPerPx, maxSide })
     const coarse = raster(bounds, 0.5, 1250)
     const r = { ...coarse, skip: masks(coarse, sheets) }
-    const choices = select(r, click && pixel(r, click))
+    const choices = select(r, click && pixel(r, click), opts.cleanMosaic)
     const chosen = choices[0]
     // Printed line drawings on a uniform backing require the ink frame, not the backing edge.
     if (click && !chosen && previous && previous.H === wb.H) return empty()

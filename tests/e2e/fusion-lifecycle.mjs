@@ -6,6 +6,282 @@ import { createRequire } from "node:module";
 const { unzipSync } = createRequire(
   new URL("../../web/package.json", import.meta.url),
 )("fflate");
+export async function verifyTiles(page, download) {
+  const btn = "#paperTileZip";
+  await page.locator(btn).waitFor();
+  let count = 0;
+  const seen = () => count++;
+  page.on("download", seen);
+  await page.evaluate(() => {
+    const encode = HTMLCanvasElement.prototype.toBlob;
+    let attempts = 0;
+    HTMLCanvasElement.prototype.toBlob = function (cb, ...args) {
+      if (++attempts !== 2) return encode.call(this, cb, ...args);
+      HTMLCanvasElement.prototype.toBlob = encode;
+      window.delayedTile = this;
+      encode.call(
+        this,
+        (blob) => {
+          window.resumeTile = () => cb(blob);
+        },
+        ...args,
+      );
+    };
+  });
+  await page.click(btn);
+  await page.waitForFunction(() => !!window.resumeTile);
+  await page.click("#stopAlignment");
+  await page.evaluate(() => window.resumeTile());
+  await page.waitForFunction(() => !PlateStudio.busy());
+  assert.equal(count, 0);
+  assert.equal(await page.evaluate(() => window.delayedTile.width), 0);
+  page.off("download", seen);
+  const zip = unzipSync(await download(page, btn, ".zip"));
+  await page.waitForFunction(() => !PlateStudio.busy());
+  const meta = JSON.parse(Buffer.from(zip["scale.json"]).toString());
+  const { width, height, tileSize, tiles, bounds, mmPerPx } = meta;
+  assert.equal(meta.version, 2);
+  assert(width * height > 8000000);
+  assert.equal(
+    tiles.length,
+    Math.ceil(width / tileSize) * Math.ceil(height / tileSize),
+  );
+  assert.equal(Object.keys(zip).length, tiles.length + 1);
+  await page.evaluate(
+    ([w, h]) => {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      window.joined = c;
+    },
+    [width, height],
+  );
+  for (const [i, t] of tiles.entries()) {
+    assert.equal(t.x, (i % Math.ceil(width / tileSize)) * tileSize);
+    assert.equal(t.y, Math.floor(i / Math.ceil(width / tileSize)) * tileSize);
+    assert.equal(t.width, Math.min(tileSize, width - t.x));
+    assert.equal(t.height, Math.min(tileSize, height - t.y));
+    assert.equal(t.minX, bounds.minX + t.x * mmPerPx);
+    assert.equal(t.minY, bounds.minY + t.y * mmPerPx);
+    await page.evaluate(
+      async ({ t, b64 }) => {
+        const im = await createImageBitmap(
+          new Blob([Uint8Array.from(atob(b64), (x) => x.charCodeAt(0))], {
+            type: "image/png",
+          }),
+        );
+        if (im.width !== t.width || im.height !== t.height)
+          throw Error("tile dimensions");
+        window.joined.getContext("2d").drawImage(im, t.x, t.y);
+        im.close();
+      },
+      { t, b64: Buffer.from(zip[t.image]).toString("base64") },
+    );
+  }
+  const stats = await page.evaluate(() => {
+    const c = window.joined,
+      { width: w, height: h } = c,
+      a = c.getContext("2d").getImageData(0, 0, w, h).data;
+    let holes = 0,
+      red = 0,
+      green = 0,
+      seamHoles = 0;
+    for (let i = 0; i < w * h; i++) {
+      const x = i % w,
+        y = Math.floor(i / w);
+      if (!a[4 * i + 3]) {
+        holes++;
+        if (
+          x > 200 &&
+          x < w - 200 &&
+          y > 200 &&
+          y < h - 200 &&
+          (x % 2048 === 0 || y % 2048 === 0)
+        )
+          seamHoles++;
+      }
+      if (a[4 * i] === 255 && a[4 * i + 1] === 128) red++;
+      if (a[4 * i] === 128 && a[4 * i + 1] === 255) green++;
+    }
+    c.width = 0;
+    delete window.joined;
+    return { holes, red, green, seamHoles };
+  });
+  console.log(
+    "tile zip",
+    JSON.stringify({ width, height, mmPerPx, count: tiles.length, ...stats }),
+  );
+  assert.equal(stats.seamHoles, 0);
+  assert.equal(stats.holes, meta.paperCoverage.transparent);
+  assert(stats.red > 30000 && stats.green > 30000);
+  assert.equal(meta.paperCoverage.missing, 0);
+}
+export async function verifyPaperExport(page, download, hasHole) {
+  const image = await download(page, "#paperPng", ".png");
+  await page.waitForFunction(() => !PlateStudio.busy());
+  const files = unzipSync(await download(page, "#paperZip", ".zip"));
+  await page.waitForFunction(() => !PlateStudio.busy());
+  const scale = JSON.parse(Buffer.from(files["scale.json"]).toString());
+  assert.equal(Object.keys(files).length, 2);
+  assert.deepEqual(Buffer.from(files[scale.image]), image);
+  assert.equal(scale.image.includes("有缺口"), hasHole);
+  assert.equal(scale.paperCoverage.missing > 0, hasHole);
+  assert(scale.mmPerPx > 0);
+  const b = scale.bounds;
+  assert(Math.abs(b.maxX - b.minX - scale.width * scale.mmPerPx) < 1e-6);
+  assert(Math.abs(b.maxY - b.minY - scale.height * scale.mmPerPx) < 1e-6);
+  const check = await page.evaluate(async (raw) => {
+    const im = await createImageBitmap(
+      new Blob([Uint8Array.from(atob(raw), (c) => c.charCodeAt(0))], {
+        type: "image/png",
+      }),
+    );
+    const c = document.createElement("canvas");
+    c.width = im.width;
+    c.height = im.height;
+    const ctx = c.getContext("2d");
+    ctx.drawImage(im, 0, 0);
+    im.close();
+    const src = document.querySelector("#paperPreviewCanvas");
+    const a = ctx.getImageData(0, 0, c.width, c.height).data,
+      b = src.getContext("2d").getImageData(0, 0, src.width, src.height).data;
+    let transparent = 0;
+    for (let i = 3; i < a.length; i += 4) if (!a[i]) transparent++;
+    return {
+      width: c.width,
+      height: c.height,
+      transparent,
+      equal: a.length === b.length && a.every((v, i) => v === b[i]),
+    };
+  }, image.toString("base64"));
+  assert(check.equal);
+  assert.equal(check.width, scale.width);
+  assert.equal(check.height, scale.height);
+  assert(check.transparent >= scale.paperCoverage.missing);
+  assert.equal(check.transparent, scale.paperCoverage.transparent);
+  const hd = "#paperHdZip";
+  assert(await page.isVisible(hd));
+  if (hasHole) {
+    await page.evaluate(() => {
+      const decode = window.createImageBitmap.bind(window);
+      window.createImageBitmap = async (...args) => {
+        window.createImageBitmap = decode;
+        const b = await decode(...args);
+        window.hdBitmap = b;
+        await new Promise((resolve) => (window.resumeHD = resolve));
+        return b;
+      };
+    });
+    let cancelled = 0;
+    const count = () => cancelled++;
+    page.on("download", count);
+    await page.click(hd);
+    await page.waitForFunction(() => !!window.resumeHD);
+    await page.click("#stopAlignment");
+    await page.evaluate(() => window.resumeHD());
+    await page.waitForFunction(() => !PlateStudio.busy());
+    page.off("download", count);
+    assert.equal(cancelled, 0);
+    assert.equal(await page.evaluate(() => window.hdBitmap.width), 0);
+    assert.match(await page.textContent("#projectStatus"), /已取消高清/);
+  }
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap.bind(window);
+    window.hdReads = 0;
+    window.createImageBitmap = (...args) => {
+      if (args[0] instanceof File) window.hdReads++;
+      return decode(...args);
+    };
+    window.restoreHD = () => {
+      window.createImageBitmap = decode;
+    };
+  });
+  const full = unzipSync(await download(page, hd, ".zip"));
+  await page.waitForFunction(() => !PlateStudio.busy());
+  const reads = await page.evaluate(() => {
+    window.restoreHD();
+    return window.hdReads;
+  });
+  assert.equal(reads, 2);
+  const meta = JSON.parse(Buffer.from(full["scale.json"]).toString());
+  assert(
+    meta.sourceRender &&
+      meta.width > scale.width &&
+      meta.mmPerPx < scale.mmPerPx,
+  );
+  assert(
+    meta.width * meta.height <= 8000000 &&
+      Math.max(meta.width, meta.height) <= 4096,
+  );
+  assert.equal(meta.bounds.minX, b.minX);
+  assert.equal(meta.bounds.minY, b.minY);
+  for (const [key, size] of [
+    ["maxX", "width"],
+    ["maxY", "height"],
+  ]) {
+    assert(Math.abs(meta.bounds[key] - b[key]) <= scale.mmPerPx + 1e-8);
+    assert(
+      Math.abs(
+        meta.bounds[key] -
+          b[key === "maxX" ? "minX" : "minY"] -
+          meta[size] * meta.mmPerPx,
+      ) < 1e-7,
+    );
+  }
+  const report = await page.evaluate(async (raw) => {
+    const im = await createImageBitmap(
+      new Blob([Uint8Array.from(atob(raw), (c) => c.charCodeAt(0))], {
+        type: "image/png",
+      }),
+    );
+    const c = document.createElement("canvas");
+    c.width = im.width;
+    c.height = im.height;
+    const g = c.getContext("2d");
+    g.drawImage(im, 0, 0);
+    im.close();
+    const data = g.getImageData(0, 0, c.width, c.height).data;
+    let holes = 0,
+      red = 0,
+      green = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (!data[i + 3]) holes++;
+      else if (data[i] === 255 && data[i + 1] <= 128 && data[i + 2] <= 128)
+        red++;
+      else if (data[i + 1] === 255 && data[i] <= 128 && data[i + 2] <= 128)
+        green++;
+    }
+    return { w: c.width, h: c.height, holes, red, green };
+  }, Buffer.from(full[meta.image]).toString("base64"));
+  assert.equal(report.w, meta.width);
+  assert.equal(report.h, meta.height);
+  assert.equal(report.holes, meta.paperCoverage.transparent);
+  assert.equal(meta.paperCoverage.missing > 0, hasHole);
+  if (!hasHole) assert(report.red > 16000 && report.green > 16000);
+  assert.equal(
+    await page.locator("#paperPreviewCanvas").evaluate((c) => c.width),
+    scale.width,
+  );
+  console.log(
+    "HD source",
+    JSON.stringify({
+      ...report,
+      step: meta.mmPerPx,
+      missing: meta.paperCoverage.missing,
+      method: meta.method,
+      reads,
+    }),
+  );
+  console.log(
+    "clean export",
+    JSON.stringify({
+      ...check,
+      step: scale.mmPerPx,
+      missing: scale.paperCoverage.missing,
+      method: scale.method,
+    }),
+  );
+}
 export async function fusionLifecycle(browser, url, syntheticImage, download) {
   const page = await browser.newPage({
     offline: true,
@@ -113,6 +389,50 @@ export async function fusionLifecycle(browser, url, syntheticImage, download) {
       return download(page, "#fusionDxf", ".dxf");
     };
     const cacheStats = () => page.evaluate(() => PlateAlign.cacheStats());
+    await page.click("#paperPreview");
+    await idle();
+    assert(
+      await page.isVisible("#paperCoverage"),
+      await page.textContent("#projectStatus"),
+    );
+    assert.match(await page.textContent("#paperCoverage"), /补拍/);
+    assert(
+      Number(await page.getAttribute("#paperCoverage", "data-missing")) > 10000,
+    );
+    console.log("fixed paper", await page.textContent("#paperCoverage"));
+    const gaps = await page.evaluate(() => {
+      const src = document.querySelector("#paperPreviewCanvas"),
+        map = document.querySelector("#paperGapMap"),
+        read = (c) =>
+          c.getContext("2d").getImageData(0, 0, c.width, c.height).data,
+        a = read(src),
+        b = read(map);
+      let marked = 0,
+        edge = 0,
+        wrong = 0;
+      for (let i = 0; i < a.length; i += 4) {
+        if (!a[i + 3]) {
+          if (!b[i + 3]) edge++;
+          else if (b[i] === 255 && b[i + 2] === 20) marked++;
+          else wrong++;
+        } else for (let j = 0; j < 4; j++) if (a[i + j] !== b[i + j]) wrong++;
+      }
+      return { marked, edge, wrong };
+    });
+    console.log("gap highlight", gaps);
+    assert.equal(
+      gaps.marked,
+      Number(await page.getAttribute("#paperCoverage", "data-missing")),
+    );
+    assert(gaps.edge > 0);
+    assert.equal(gaps.wrong, 0);
+    assert.match(await page.textContent("#paperGapHint"), /不要用/);
+    await page.click("#paperGapToggle");
+    assert(await page.isHidden("#paperGapMap"));
+    assert(await page.isVisible("#paperPreviewCanvas"));
+    await page.click("#paperGapToggle");
+    assert(await page.isVisible("#paperGapMap"));
+    await verifyPaperExport(page, download, true);
     const first = await solve();
     const two = await cacheStats();
     assert(two.entries >= 2 && two.estimatedBytes <= two.budget);

@@ -42,3 +42,16 @@ test("ZIP UTF-8 名称、CRC32、内容、目录偏移及条目数量",async()=>
     assert.deepEqual(b.subarray(o+30+n,o+30+n+body.length),body);p+=46+n;
   }assert.equal(p,end);
 });
+
+test("逐纸记录按照片隔离，拒绝重复编号、越界和外部变换",async()=>{
+ const draft={version:1,format:"A4",applied:false,sheets:[{role:"BR",xMm:151,yMm:235},{role:"TL",xMm:150,yMm:232.65}]};
+ const doc=await unpack(await pack([{...sample(),sheetDraft:draft},{...sample(),index:1,group:4}]));assert.deepEqual(doc.rows[0].sheetDraft,draft);assert.equal(doc.rows[1].sheetDraft,undefined);
+ for(const patch of [{version:2},{applied:true},{format:"A5"},{H:[]},{sheets:[draft.sheets[0],draft.sheets[0]]},...[{xMm:0},{role:"XX"},{yMm:110},{yMm:1001},{matrix:[]}].map(v=>({sheets:[draft.sheets[0],{...draft.sheets[1],...v}]}))])await assert.rejects(pack([{...sample(),sheetDraft:{...draft,...patch}}]),/逐纸/);
+});
+test("校正副本只存重算输入，拒绝非法端点、半径及未知版本",async()=>{
+ const sheetDraft={version:1,applied:false,format:"A4",sheets:["TL","BR"].map(role=>({role,xMm:150,yMm:235}))};const line={a:[1,2],b:[90,3],radii:[1,2],mm:44};const lines=[line,{...line,b:[1,70]}];const sheetCopy={version:1,width:100,height:80,lines};const row={...sample(),imgW:100,imgH:80,sheetDraft,sheetCopy};assert.deepEqual((await unpack(await pack([row]))).rows[0].sheetCopy,sheetCopy);
+ for(const patch of [{version:2},{matrix:[]},{width:99},{lines:[line]},...[{a:[-1,0]},{b:[100,0]},{b:[2,2]},{radii:[0,1]},{mm:-1},{extra:true}].map(p=>({lines:[line,{...line,...p}]}))])await assert.rejects(pack([{...row,sheetCopy:{...sheetCopy,...patch}}]),/副本/);
+});
+test("副本隔离独立于可删除的纸距；普通项目不自动隔离",async()=>{
+ const rows=[sample(),{...sample(),index:1,group:4,isolatedCopy:true}];const doc=await unpack(await pack(rows));assert.equal(doc.rows[0].isolatedCopy,undefined);assert.equal(doc.rows[1].isolatedCopy,true);for(const v of [false,1,"true",{}])await assert.rejects(pack([{...sample(),isolatedCopy:v}]),/隔离/);
+});

@@ -210,6 +210,12 @@ export const PlatePrintScale = (function () {
     const fmt = res.paper?.format,
       single = res.multitarget?.sheets?.length === 1
     const standard = { factor: 1, mode, note: single ? `${fmt} 版式 · 原尺寸` : `${fmt} 多靶 · 原尺寸` }
+    if (!single && mode.startsWith("measured:"))
+      return {
+        ...standard,
+        classification: "multi",
+        note: "多张标靶仍按原版式计算，未套用单张纸的实测中心距。请核对样板横、纵尺寸。",
+      }
     if (!single || mode === "native" || !fmt) return standard
     const ref = fmt === "A3" ? 197 : 150
     if (mode.startsWith("measured:")) {
@@ -289,6 +295,12 @@ export const PlatePrintScale = (function () {
     wb.history.forEach(convert)
     wb.future.forEach(convert)
   }
-  return { calibrate, transform, rescale }
+  function describe(scale: Scale) {
+    if (scale.classification === "multi") return scale.note
+    const x = scale.factor.toFixed(5),
+      y = (scale.factorY ?? scale.factor).toFixed(5)
+    return scale.note + ` · 横向 ×${x}，纵向 ×${y}`
+  }
+  return { calibrate, transform, rescale, describe }
 })()
 Object.assign(globalThis, { PlatePrintScale })

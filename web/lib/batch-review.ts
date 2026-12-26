@@ -1,5 +1,5 @@
 import { policy } from "./scan.ts"
-import { digestPhoto, observations } from "./observation-review.ts"
+import { digestPhoto, observations, knownDigest } from "./observation-review.ts"
 import { selectedCamera } from "./camera-panel.ts"
 import type { CameraProfile } from "./camera.ts"
 import type { Point, Segment, Path } from "./geometry.ts"
@@ -62,7 +62,22 @@ interface Assessment {
   text: string
   reasons: string[]
 }
+export type SheetDraft = {
+  version: 1
+  applied: false
+  format: "A4" | "A3"
+  sheets: { role: string; xMm: number; yMm: number }[]
+}
+export type SheetCopy = {
+  version: 1
+  width: number
+  height: number
+  lines: { a: Point; b: Point; radii: Point; mm: number }[]
+}
 export interface BatchRow extends Partial<Projection> {
+  isolatedCopy?: true
+  sheetCopy?: SheetCopy
+  sheetDraft?: SheetDraft
   index: number
   group: number
   file: File
@@ -97,8 +112,8 @@ interface Dependencies {
   clearWorkbench: () => void
   analyzePhotoFile: (
     file: File,
-    options?: { keepBatch: boolean; profile?: CameraProfile | null },
-  ) => Promise<{ result: Calibration } | void>
+    options?: { keepBatch: boolean; profile?: CameraProfile | null; cached?: BatchRow },
+  ) => Promise<{ result: Calibration; cached?: boolean } | void>
   wbSync: () => void
   wbFit: (reset: boolean) => void
   wbRender: () => void
@@ -155,7 +170,9 @@ export const createPlateReview = (function () {
   // 按文件内容与实物尺度隔离，不保存原片、缩略图或可识别文件名。
   const session = new Map<string, Saved>()
   const localEdits = new WeakMap<File, Saved>()
+  const copyFiles = new WeakSet<File>()
   async function keyOf(file: File, settings: Settings) {
+    if (copyFiles.has(file)) return null
     const hash = await digestPhoto(file)
     return hash
       ? JSON.stringify(
@@ -195,6 +212,7 @@ export const createPlateReview = (function () {
       db.close()
     }
   }
+  const temporary = new WeakSet<Saved>()
   async function lookup(file: File, options: Settings) {
     const key = await keyOf(file, options)
     const data =
@@ -220,6 +238,7 @@ export const createPlateReview = (function () {
       settings: data.settings,
       snapshot: { auto, segments, crop, theta, active, activeLayer, layers },
       frame: data.frame,
+      temporary: temporary.has(data),
     })
   }
 
@@ -329,8 +348,88 @@ export const createPlateReview = (function () {
         restoring = false
       }
     }
+    // 手动与离图保存共用顺序，避免慢事务覆盖后续版本。仅持有小型快照，不持有画布。
+    let writes = Promise.resolve()
+    let drafts = Promise.resolve()
+
+    const saves = new WeakMap<BatchRow, "后台保存中" | "仅本页保留" | "请保存项目">()
+    const versions = new WeakMap<BatchRow, number>()
+    const computed = new WeakMap<BatchRow, { file: File; settings: string }>()
+    // 先更新会话草稿；队列只串行执行落盘，已开始的事务不中断。
+    function enqueue(file: File, record: Saved, auto = false) {
+      temporary.add(record)
+      const lookupKey = keyOf(file, record.settings)
+      const prepared = drafts.then(async () => {
+        const key = await lookupKey
+        if (key) session.set(key, record)
+        else localEdits.set(file, record)
+        return key
+      })
+      // 摘要即便逆序完成，也按用户编辑顺序发布会话版本，不等数据库事务。
+      drafts = prepared.then(
+        () => {},
+        () => {},
+      )
+      const pending = writes.then(async () => {
+        const key = await prepared
+        if (!key) throw Error("缺少本机摘要")
+        // 同一内容、比例和相机配置已有更新草稿时，跳过过期的自动写入。
+        if (auto && session.get(key) !== record) return false
+        await access(key, record)
+        temporary.delete(record)
+        return true
+      })
+      writes = pending.then(
+        () => {},
+        () => {},
+      )
+      return pending
+    }
+    function background(row: BatchRow) {
+      if (!row.snapshot || !row.frame) return
+      const version = (versions.get(row) ?? 0) + 1
+      versions.set(row, version)
+      const token = generation,
+        record = { snapshot: row.snapshot, settings: row.settings, frame: row.frame }
+      saves.set(row, "后台保存中")
+      const valid = () => token === generation && rows.includes(row) && versions.get(row) === version
+      const finish = (ok: boolean) => {
+        if (!valid()) return
+        if (ok) saves.delete(row)
+        else saves.set(row, "仅本页保留")
+        row.saved = ok
+        if (current === row && row.file === wb.sourceFile && savedViewport === viewportKey()) {
+          dirtyCanvas = !ok
+          message(ok ? "saved" : "session", ok ? "已自动保存到本机浏览器" : "仅保存在当前页面，关闭前请导出")
+        }
+        draw()
+      }
+      setTimeout(() => {
+        if (valid() && row !== current && row.state !== "running") {
+          row.fp = model.fingerprint(record.snapshot)
+          evaluate(row)
+          groups.normalize(rows)
+          draw()
+        }
+      }, 0)
+      // 同内容原片共用持久化键，不允许两份独立编辑互相覆盖。
+      const key = knownDigest(row.file)
+      if (key && rows.some((r) => r !== row && knownDigest(r.file) === key)) {
+        saves.set(row, "请保存项目")
+        return
+      }
+
+      void enqueue(row.file, record, true).then(
+        (ok) => finish(ok),
+        () => finish(false),
+      )
+    }
     async function persist() {
       if (running || saving || !wb.sourceFile || !wb.H) return
+      if (copyFiles.has(wb.sourceFile)) {
+        message("session", "副本不覆盖原片编辑，请使用保存项目。 ")
+        return
+      }
       markCanvas()
       if (
         !applied ||
@@ -355,11 +454,11 @@ export const createPlateReview = (function () {
       saveBtn.disabled = true
       message("saving", "正在保存…")
       try {
-        const key = await keyOf(file, record.settings)
-        if (key) session.set(key, record)
-        else localEdits.set(file, record)
-        if (!key) throw new Error("无法使用文件摘要")
-        await access(key, record)
+        if (row) {
+          versions.set(row, (versions.get(row) ?? 0) + 1)
+          saves.delete(row)
+        }
+        await enqueue(file, record)
         if (serial !== revision || canvas !== wb.sourceCanvas || viewport !== viewportKey()) {
           if (canvas === wb.sourceCanvas) message("dirty", "保存时图片已变化，请重新保存")
           return
@@ -428,7 +527,10 @@ export const createPlateReview = (function () {
         canvas === wb.sourceCanvas &&
         !wb.active.length
       )
-        restore(saved)
+        if (restore(saved) && saved.temporary) {
+          dirtyCanvas = true
+          message("session", "仅保存在当前页面，关闭前请导出")
+        }
     }
     const header = node("div", "br-bar br-head"),
       status = node("span", "br-status")
@@ -809,7 +911,8 @@ export const createPlateReview = (function () {
         article.dataset.duplicateOf = String(twin)
         title.append(node("badge", "", `重复原片 #${twin + 1}`))
       }
-      if (r.saved || r.edited) title.append(node("badge", "", r.saved ? "已保存" : "已修改"))
+      if (r.saved || r.edited)
+        title.append(node("badge", "", saves.get(r) ?? (r.saved ? "已保存" : "已修改")))
       const pair = node("div", "br-pair")
       pair.append(
         preview("原图", r.original, "暂无预览"),
@@ -954,6 +1057,7 @@ export const createPlateReview = (function () {
           r.result,
           r.counts,
           r.saved,
+          saves.get(r),
           r.edited,
           r.group,
           r.primary,
@@ -980,7 +1084,26 @@ export const createPlateReview = (function () {
       while (grid.children.length > visible.length) grid.lastElementChild!.remove()
       if (!visible.length) grid.append(node("p", "", "当前筛选下没有图片。"))
     }
+    function updatePhotoGuide() {
+      const hint = el("photoGuide"),
+        copy = el("copyOpen")
+      if (!hint || !copy) return
+      const same = current ? rows.filter((r) => r.group === current!.group && !r.excluded) : []
+      const available =
+        same.length > 1 &&
+        same.every((r) => r.H && r.res?.ok && r.state !== "failed" && r.state !== "cancelled")
+      copy.hidden = !available
+      const text = available
+        ? `同一样板 ${same.length} 张。固定标靶量尺寸选「精确测量」，移动靶纸去遮挡选「高清复制」。`
+        : same.length > 1
+          ? "同组还有未标定照片，请先重试或排除。"
+          : rows.length > 1
+            ? "同一样板拍了多张？勾选对应照片，再点「选中建组」。不同样板不用合组。"
+            : "单图可直接测量。精测请追加带靶照片；手机没动且已移走靶纸，选「固定机位无靶补拍」。"
+      if (hint.textContent !== text) hint.textContent = text
+    }
     function draw() {
+      updatePhotoGuide()
       const evidence = observations(rows)
       duplicateOf = evidence.duplicates
       const done = rows.filter((r) => !["pending", "running", "cancelled"].includes(r.state)).length
@@ -1092,7 +1215,7 @@ export const createPlateReview = (function () {
         thickness: el("thicknessMm").value,
       }
     }
-    function snapshot(r: BatchRow) {
+    function snapshot(r: BatchRow, defer = false) {
       markCanvas()
       r.settings = structuredClone(applied ?? settings())
       r.frame = frame()
@@ -1101,6 +1224,8 @@ export const createPlateReview = (function () {
       r.sheets = structuredClone(wb.sheets)
       for (const key of ["H", "cam", "dist", "imgW", "imgH", "imagePlaneBounds", "imageHull"] as const)
         Object.assign(r, { [key]: structuredClone(wb[key]) })
+      if (r.res?.ok && r.H) computed.set(r, { file: r.file, settings: JSON.stringify(r.settings) })
+      if (defer) return
       r.fp = model.fingerprint(r.snapshot)
       evaluate(r)
       groups.normalize(rows)
@@ -1120,6 +1245,8 @@ export const createPlateReview = (function () {
       if (!current || current.file !== wb.sourceFile) return
       root.dispatchEvent(new CustomEvent("plate-revised", { detail: current.group }))
       current.saved = false
+      versions.set(current, (versions.get(current) ?? 0) + 1)
+      saves.delete(current)
       const r = current
       snapshot(r)
       r.edited = true
@@ -1138,15 +1265,25 @@ export const createPlateReview = (function () {
       if (current && current.file === wb.sourceFile) finishDraft()
       clearTimeout(timer)
       if (current && current.file === wb.sourceFile && wb.H) {
-        if (dirtyCanvas || savedViewport !== viewportKey()) {
-          current.edited = true
-          current.saved = false
-        }
-        snapshot(current)
-        try {
-          capture(current)
-        } catch (_) {
-          current.result = null
+        const changed = dirtyCanvas || savedViewport !== viewportKey()
+        if (changed || !current.snapshot) {
+          if (changed) {
+            current.edited = true
+            current.saved = false
+          }
+          snapshot(current, changed && !!current.snapshot)
+          try {
+            capture(current)
+          } catch {
+            current.result = null
+          }
+          if (
+            changed &&
+            !wb.active.length &&
+            applied?.mode === scaleMode() &&
+            wb.res?.printScale?.mode === scaleMode()
+          )
+            background(current)
         }
       }
       current = null
@@ -1189,7 +1326,20 @@ export const createPlateReview = (function () {
         state.focalManual = r.settings.manual
         el("focalPx").value = r.settings.focal
         el("thicknessMm").value = r.settings.thickness
-        const out = await analyzePhotoFile(r.file, { keepBatch: true, profile: r.settings.profile ?? null })
+        const cache = computed.get(r)
+        const reuse =
+          cache?.file === r.file &&
+          cache.settings === JSON.stringify(r.settings) &&
+          r.res?.ok &&
+          r.frame &&
+          r.snapshot &&
+          r.H &&
+          previous.state !== "failed"
+        const out = await analyzePhotoFile(r.file, {
+          keepBatch: true,
+          profile: r.settings.profile ?? null,
+          cached: reuse ? r : undefined,
+        })
         if (interrupted()) return
         const res = out?.result
         if (
@@ -1221,10 +1371,22 @@ export const createPlateReview = (function () {
           )
         } else if (stored && restore(stored)) {
           r.edited = true
-          r.saved = true
+          r.saved = !stored.temporary
+          if (stored.temporary) {
+            saves.set(r, "仅本页保留")
+            message("session", "仅保存在当前页面，关闭前请导出")
+          }
         }
-        snapshot(r)
-        capture(r)
+        if (out?.cached) {
+          r.fp = previous.fp ?? model.fingerprint(r.snapshot!)
+          r.assessment = previous.assessment
+          r.state = previous.state
+          r.reason = previous.reason
+          if (!r.assessment) evaluate(r)
+        } else {
+          snapshot(r)
+          capture(r)
+        }
         current = r
       } catch (err) {
         if (generation !== token) return
@@ -1364,6 +1526,7 @@ export const createPlateReview = (function () {
       filter.value = "all"
       grid.scrollTop = 0
       root.hidden = !rows.length
+      updatePhotoGuide()
       if (!rows.length) {
         grid.replaceChildren()
         if (el("wbBatchBar")) el("wbBatchBar").hidden = true
@@ -1372,6 +1535,8 @@ export const createPlateReview = (function () {
       return run(rows, false)
     }
     // 仅读取当前批次；打开归档时从原片重算投影，禁止从外部档案直接采用相机矩阵。
+    const sheetDrafts = new WeakMap<File, SheetDraft>()
+    const copyInputs = new WeakMap<File, SheetCopy>()
     function projectRows() {
       if (running || saving) throw Error("请等待当前批次或保存结束")
       if (wb.H && wb.sourceFile) {
@@ -1389,10 +1554,18 @@ export const createPlateReview = (function () {
             excluded: false,
           }
           snapshot(single)
+          if (copyFiles.has(single.file)) single.isolatedCopy = true
+          single.sheetCopy = copyInputs.get(single.file)
+          single.sheetDraft = sheetDrafts.get(single.file)
           return [single]
         }
       }
       if (!rows.length) throw Error("请先导入照片")
+      for (const row of rows) {
+        row.sheetDraft = sheetDrafts.get(row.file)
+        if (copyFiles.has(row.file)) row.isolatedCopy = true
+        row.sheetCopy = copyInputs.get(row.file)
+      }
       return rows
     }
     async function importRows(entries: BatchRow[], index: number, onInstall?: () => void) {
@@ -1416,6 +1589,13 @@ export const createPlateReview = (function () {
         token = generation
       await reset
       if (token !== generation) throw new DOMException("批次已切换", "AbortError")
+      for (const row of entries) {
+        if (row.sheetDraft) sheetDrafts.set(row.file, structuredClone(row.sheetDraft))
+        if (row.isolatedCopy || row.sheetCopy) copyFiles.add(row.file)
+        if (row.sheetCopy) {
+          copyInputs.set(row.file, structuredClone(row.sheetCopy))
+        }
+      }
       rows = next
       onInstall?.()
       root.hidden = false
@@ -1441,7 +1621,46 @@ export const createPlateReview = (function () {
       importRows,
       hasRows: () => rows.length > 0,
       hasProjectRows: () => rows.some((r) => r.fromProject),
+      sheetDraft: (file: File) => sheetDrafts.get(file),
+      copyInput: (file: File) => copyInputs.get(file),
+      updateCopy(file: File, input: SheetCopy) {
+        if (
+          !copyFiles.has(file) ||
+          file !== wb.sourceFile ||
+          running ||
+          saving ||
+          !sheetDrafts.has(file) ||
+          input.width !== wb.imgW ||
+          input.height !== wb.imgH
+        )
+          return
+        const previous = copyInputs.get(file),
+          next = structuredClone(input)
+        copyInputs.set(file, next)
+        return () => {
+          if (copyInputs.get(file) !== next) return
+          if (previous) copyInputs.set(file, previous)
+          else copyInputs.delete(file)
+        }
+      },
+      rememberSheet: (file: File, draft?: SheetDraft) => {
+        if (file !== wb.sourceFile || running || saving) return false
+        const old = sheetDrafts.get(file)
+        if (
+          !draft ||
+          old?.format !== draft.format ||
+          old.sheets.length !== draft.sheets.length ||
+          !old.sheets.every((s) =>
+            draft.sheets.some((t) => s.role === t.role && s.xMm === t.xMm && s.yMm === t.yMm),
+          )
+        )
+          copyInputs.delete(file)
+        if (draft) sheetDrafts.set(file, structuredClone(draft))
+        else sheetDrafts.delete(file)
+        return true
+      },
       activeIndex: () => current?.index ?? 0,
+      activeGroup: () => current?.group ?? null,
       busy: () => running || saving,
     }
   }

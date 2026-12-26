@@ -95,6 +95,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     close?: () => void
   }
   type Result = {
+    cached?: boolean
     packet?: Packet
     result: Analysis
     elapsedMs: number
@@ -464,7 +465,8 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
         manual: "手动选择",
         embedded: "单文件离线版",
       }[engineSource] || ""
-    pill.textContent = "WASM：就绪 v" + version
+    pill.textContent = "就绪 v" + version
+    pill.title += " · WASM v" + version
   }
   function renderWasmLoading() {
     var pill = el("wasmPill")
@@ -849,7 +851,966 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       return "medium"
     return "none"
   }
+  let pairJob: AbortController | undefined
+  function stopPair() {
+    pairJob?.abort()
+    pairJob = undefined
+    el("pairView").hidden = true
+    el("pairRevertBtn").onclick = null
+    el("pairRevertBtn").textContent = "撤回右图预览"
+    el("pairCaption").textContent = "实测纸距预览"
+    const toggle = el("pairCadBtn")
+    toggle.onclick = null
+    toggle.hidden = true
+    toggle.setAttribute("aria-pressed", "false")
+    toggle.textContent = "叠加图纸"
+    el("pairCadNote").textContent = ""
+    el("pairState").textContent = ""
+    for (const id of ["pairBefore", "pairAfter"]) {
+      const canvas = el(id) as HTMLCanvasElement
+      canvas.width = canvas.height = 0
+    }
+  }
+  function setupPair(planes: number[][][]) {
+    const panel = el("sheetPair") as HTMLDetailsElement
+    panel.hidden = false
+    panel.ontoggle = async () => {
+      stopPair()
+      const file = wb.sourceFile
+      if (!panel.open || !file) return
+      const job = new AbortController()
+      pairJob = job
+      const label = el("pairState")
+      label.textContent = "正在生成对照图…"
+      try {
+        const { images, grid } = await PlateMosaic.compareSheet(file, wb.imgW, wb.imgH, planes, job.signal)
+        if (job.signal.aborted || file !== wb.sourceFile || !panel.open) return
+        for (const [i, id] of ["pairBefore", "pairAfter"].entries()) {
+          const c = el(id) as HTMLCanvasElement
+          c.width = grid.width
+          c.height = grid.height
+          c.getContext("2d")!.putImageData(images[i], 0, 0)
+        }
+        label.textContent = `每幅 ${grid.width} × ${grid.height} 像素，${grid.mmPerPx.toFixed(3)} 毫米/像素。`
+        const toggle = el("pairCadBtn"),
+          note = el("pairCadNote")
+        const source = wb.H
+        const unavailable = !!(wb.cam || wb.dist || wb.auto.audit?.applied || !source)
+        toggle.hidden = unavailable
+        if (unavailable) note.textContent = "当前图含镜头模型或额外校正，暂只显示底图。"
+        const revert = el("pairRevertBtn"),
+          caption = el("pairCaption")
+        const epoch = editEpoch
+        let snapshot: Snapshot | undefined
+        function renderPair(candidate: boolean, overlay: boolean) {
+          if (job.signal.aborted || file !== wb.sourceFile || wb.H !== source || epoch !== editEpoch) {
+            clearSheetPreview()
+            return
+          }
+          let pair: ReturnType<typeof PlateMosaic.projectDrawing>[] | undefined
+          if (overlay && source && !unavailable) {
+            try {
+              // 快照只含图纸数据，不持有撤销栈或原片；重做始终从原快照投影。
+              snapshot ??= wbSnapshot()
+              const base = snapshot
+              pair = planes.map((h) => PlateMosaic.projectDrawing(base, source, h))
+            } catch (e) {
+              note.textContent = e instanceof Error ? e.message : "无法投影图纸"
+              return
+            }
+          }
+          for (const [i, id] of ["pairBefore", "pairAfter"].entries()) {
+            const index = candidate ? i : 0
+            const ctx = (el(id) as HTMLCanvasElement).getContext("2d")!
+            ctx.putImageData(images[index], 0, 0)
+            if (!pair) continue
+            const d = pair[index]
+            function trace(points: Pt[], closed: boolean, color: string) {
+              ctx.beginPath()
+              ctx.lineWidth = 2
+              ctx.strokeStyle = color
+              for (const [j, [x, y]] of points.entries()) {
+                const u = (x - grid.bounds.minX) / grid.mmPerPx,
+                  v = (y - grid.bounds.minY) / grid.mmPerPx
+                if (j) ctx.lineTo(u, v)
+                else ctx.moveTo(u, v)
+              }
+              if (closed) ctx.closePath()
+              ctx.stroke()
+            }
+            for (const k of ["outer", "inner"] as const) {
+              for (const e of d.auto[k]) trace(e, false, "#006aff")
+              for (const path of d.segments[k]) trace(path.points, path.closed, "#eb1752")
+            }
+          }
+
+          if (!unavailable)
+            note.textContent = overlay ? "蓝色：自动轮廓与内线；红色：已完成的手绘线。仅预览，未应用。" : ""
+          toggle.setAttribute("aria-pressed", String(overlay))
+          toggle.textContent = overlay ? "只看底图" : "叠加图纸"
+          caption.textContent = candidate ? "实测纸距预览" : "标称纸距（已撤回预览）"
+          revert.textContent = candidate ? "撤回右图预览" : "恢复右图预览"
+          showing = candidate
+          drawing = overlay
+        }
+        let showing = true,
+          drawing = false
+        revert.onclick = () => renderPair(!showing, drawing)
+        if (!unavailable) toggle.onclick = () => renderPair(showing, !drawing)
+        el("pairView").hidden = false
+      } catch (error) {
+        if (job.signal.aborted) return
+        stopPair()
+        label.textContent = error instanceof Error ? error.message : "无法生成预览，原图未变。"
+      }
+    }
+  }
+  let endSheetTrial: (() => void) | undefined
+  function resetCopy() {
+    if (endSheetTrial) wbRender()
+    const copy = el("sheetCopyBtn"),
+      exportBtn = el("sheetCopyDxfBtn")
+    el("sheetCopyProjectBtn").hidden = true
+    el("sheetCopyProjectBtn").onclick = null
+    copy.onclick = exportBtn.onclick = null
+    copy.textContent = "生成校正副本"
+    exportBtn.hidden = true
+    el("sheetCopy").hidden = true
+    el("sheetCopy").querySelector("[data-sheet-trial]")?.remove()
+    el("sheetCopyStatus").textContent = ""
+  }
+  function prepareCopy(
+    res: Analysis,
+    planes: number[][][],
+    matches: () => boolean,
+    input: import("./batch-review.ts").SheetCopy,
+  ) {
+    const epoch = editEpoch,
+      file = wb.sourceFile,
+      target = PlatePrecision.target,
+      copy = el("sheetCopyBtn"),
+      exportBtn = el("sheetCopyDxfBtn"),
+      note = el("sheetCopyStatus")
+    let rollback: (() => void) | undefined
+    el("sheetCopy").hidden = false
+    const valid = () => {
+      if (
+        !matches() ||
+        epoch !== editEpoch ||
+        target !== PlatePrecision.target ||
+        file !== wb.sourceFile ||
+        sheetConflict(res, planes)
+      ) {
+        clearSheetPreview()
+        el("sheetStatus").textContent = "当前设置或图纸已变化，请重新预览。"
+        return false
+      }
+      return true
+    }
+    copy.onclick = () => {
+      if (!exportBtn.hidden) {
+        exportBtn.hidden = true
+        exportBtn.onclick = null
+        copy.textContent = "生成校正副本"
+        el("sheetCopyProjectBtn").hidden = true
+        el("sheetCopyProjectBtn").onclick = null
+        el("sheetCopy").querySelector("[data-sheet-trial]")?.remove()
+        wbRender()
+        rollback?.()
+        rollback = undefined
+        note.textContent = "副本已丢弃，原图未变。"
+        return
+      }
+      if (!valid() || !wb.H) return
+      try {
+        const original = wbSnapshot(),
+          mapped = PlateMosaic.projectTransaction(
+            { ...original, sheets: wb.sheets, viewCenter: wb.viewCenter },
+            wb.H,
+            planes[1],
+            { width: wb.imgW, height: wb.imgH },
+          ).after
+        const result = window.PlateDxf.build(mapped),
+          base = window.PlateDxf.build(original)
+        if (!result.entities || result.entities !== base.entities)
+          throw Error("没有有效图元或图元数量变化，未生成副本。")
+        const tryView = document.createElement("button")
+        tryView.type = "button"
+        tryView.textContent = "在主画布试看校正"
+        tryView.dataset.sheetTrial = "true"
+        let showing = false
+        tryView.onclick = () => {
+          if (!valid()) return
+          const prior = {
+            H: wb.H,
+            sheets: wb.sheets,
+            hull: wb.hull,
+            viewCenter: wb.viewCenter,
+            auto: wb.auto,
+            segments: wb.segments,
+            imageHull: wb.imageHull,
+          }
+          showing = !showing
+          if (showing) {
+            try {
+              Object.assign(wb, {
+                ...mapped,
+                hull: convexHull(mapped.sheets.flat()),
+                auto: { ...prior.auto, ...mapped.auto, sizeMm: null },
+              })
+              wbRender()
+            } finally {
+              Object.assign(wb, prior)
+            }
+            endSheetTrial = () => {
+              showing = false
+              tryView.textContent = "在主画布试看校正"
+              note.textContent = "已返回原画布。"
+            }
+          } else wbRender()
+          tryView.textContent = showing ? "返回原画布" : "在主画布试看校正"
+          note.textContent = showing
+            ? "仅显示校正结果。移动或编辑画布即回到原坐标；保存仍使用原坐标。"
+            : "已返回原画布。"
+        }
+        note.before(tryView)
+        rollback = file ? review.updateCopy(file, input) : undefined
+        copy.textContent = "丢弃副本"
+        exportBtn.hidden = false
+        note.textContent = `已生成 ${result.entities} 条线的独立副本。仅「导出校正 DXF」使用新坐标，原项目和常规导出不变。`
+        if (rollback) note.textContent += " 已更新本图核对线，点「保存项目」保留；丢弃副本会撤回本次更新。"
+        const project = el("sheetCopyProjectBtn")
+        project.hidden = false
+        project.disabled = false
+        const store = async () => {
+          if (!valid() || !file) return
+          project.disabled = true
+          try {
+            const row = review.projectRows().find((r) => r.file === file)
+            if (!row?.snapshot || !row.sheetDraft) throw Error("原图信息不完整，请重新预览。")
+            const copyRow = {
+              ...row,
+              index: 0,
+              group: 1,
+              primary: true,
+              excluded: false,
+              saved: false,
+              sheetCopy: input,
+            }
+            const blob = await PlateProject.pack([copyRow], { target, activeIndex: 0, plans: [] })
+            if (project.onclick !== store || !valid()) return
+            const link = document.createElement("a")
+            link.href = URL.createObjectURL(blob)
+            link.download = "plate-corrected-" + baseFileName() + ".plate"
+            link.click()
+            setTimeout(() => URL.revokeObjectURL(link.href), 30000)
+            note.textContent = "已生成单图校正项目。重开后展开纸距核对，按原片重新预览并生成副本。"
+          } catch (e) {
+            if (project.onclick === store) note.textContent = e instanceof Error ? e.message : "副本另存失败"
+          } finally {
+            if (project.onclick === store) project.disabled = false
+          }
+        }
+        project.onclick = store
+        exportBtn.onclick = () => {
+          if (valid())
+            downloadDataUri(
+              "data:application/dxf;charset=utf-8," + encodeURIComponent(result.content),
+              "plate-corrected-" + baseFileName() + ".dxf",
+            )
+        }
+      } catch (e) {
+        note.textContent = e instanceof Error ? e.message : "副本生成失败"
+      }
+    }
+  }
+  function clearSheetPreview() {
+    resetCopy()
+    const pair = el("sheetPair") as HTMLDetailsElement
+    pair.ontoggle = null
+    pair.open = false
+    pair.hidden = true
+    stopPair()
+    el("sheetPreview").hidden = true
+    el("sheetVerdict").textContent = ""
+    el("sheetNextBtn").onclick = null
+    el("sheetNextBtn").hidden = true
+    el("sheetNextBtn").textContent = ""
+    const numbers = el("sheetNumbers") as HTMLDetailsElement
+    numbers.open = false
+    numbers.hidden = true
+    el("sheetBreakdown").textContent = ""
+  }
+  function sheetConflict(res: Analysis, planes: number[][][]) {
+    if (!wb.H || wb.res !== res || !wb.sourceFile || !planes?.[1]) return "照片已变化，请重新识别。"
+    if (wb.cam || wb.dist || res.cameraFit || res.selfcal?.solution)
+      return "当前使用镜头校正，两种坐标不能直接叠加。"
+    if (res.printScale?.mode !== scaleMode()) return "用纸设置已变，请先重新标定。"
+    if (wb.active.length || wb.drag || draftShape || previewScale) return "请先完成绘制或退出其他编辑预览。"
+    if (wb.auto.audit?.applied || wb.auto.audit?.checks.length || res.correction?.some((k) => k !== 1))
+      return "已有尺寸核对或整图校正，不能直接沿用旧坐标。"
+    if (wb.crop) return "原图有裁剪范围，需先核对裁剪边界。"
+    const project = window.PlateStudio.projectionConflict()
+    if (project) return project
+    try {
+      const nominal = planes[0]
+      if (
+        nominal.length !== 3 ||
+        wb.H.some((r, i) =>
+          r.some(
+            (v, j) =>
+              !Number.isFinite(nominal[i]?.[j]) ||
+              Math.abs(v - nominal[i][j]) > 1e-7 * Math.max(1, Math.abs(v)),
+          ),
+        )
+      )
+        return "工作台与标称坐标不一致。"
+      PlateMosaic.projectDrawing(wb, wb.H, planes[1])
+    } catch {
+      return "图纸端点无法安全投影。"
+    }
+    return null
+  }
+  function resetSheetCheck(res?: Analysis) {
+    const remember = el("rememberSheetBtn"),
+      forget = el("forgetSheetBtn"),
+      memory = el("memorySheetStatus")
+    remember.disabled = true
+    remember.onclick = null
+    forget.hidden = true
+    forget.onclick = null
+    memory.textContent = ""
+    const panel = el("sheetCheck") as HTMLDetailsElement,
+      rows = el("sheetRows"),
+      status = el("sheetStatus"),
+      save = el("sheetDraftBtn"),
+      preview = el("sheetPreviewBtn"),
+      output = el("sheetPreview")
+    const lines = el("checkLines") as HTMLDetailsElement,
+      photo = el("linePhoto") as HTMLCanvasElement,
+      undo = el("undoCheckBtn"),
+      list = el("lineLengths"),
+      prompt = el("linePrompt")
+    const fine = el("lineFine") as HTMLDetailsElement,
+      lens = el("fineCanvas") as HTMLCanvasElement,
+      select = el("finePoint") as HTMLSelectElement,
+      zoom = el("fineScale") as HTMLSelectElement,
+      restore = el("fineRestoreBtn"),
+      pos = el("finePosition")
+    fine.open = false
+    fine.hidden = true
+    fine.ontoggle = null
+    lens.width = 0
+    lens.onclick = null
+    lens.onkeydown = null
+    select.onchange = null
+    select.replaceChildren()
+    zoom.onchange = null
+    zoom.value = "8"
+    restore.onclick = null
+    pos.textContent = ""
+    lines.open = false
+    lines.ontoggle = null
+    photo.onclick = null
+    photo.width = 0
+    undo.onclick = null
+    list.replaceChildren()
+    prompt.textContent = ""
+    preview.disabled = true
+    preview.onclick = null
+    clearSheetPreview()
+    panel.open = false
+    panel.hidden = true
+    rows.replaceChildren()
+    status.textContent = ""
+    save.disabled = true
+    save.onclick = null
+    panel.ontoggle = null
+    const sheets = res?.multitarget?.sheets
+    if (!sheets || sheets.length < 2) return
+    panel.hidden = false
+    const fmt = res?.paper?.format,
+      roles = ["TL", "TR", "BL", "BR", "C"]
+    const slots = sheets.map((s) => Math.floor(s.markers_used[0] / 4)).sort((a, b) => a - b)
+    if (
+      !fmt ||
+      res.paper.ambiguous ||
+      new Set(slots).size !== slots.length ||
+      slots.some((i) => !roles[i]) ||
+      sheets.some(
+        (s) =>
+          s.rotation_ambiguous ||
+          s.markers_used.some((mid) => Math.floor(mid / 4) !== Math.floor(s.markers_used[0] / 4)),
+      )
+    ) {
+      status.textContent = "无法确认每张标靶的编号或方向。请拍全各张纸的四个角标后重试。"
+      return
+    }
+    const [width, height] = PlateTargets.formats[fmt].center_span_mm
+    panel.ontoggle = () => {
+      if (!panel.open || rows.childElementCount) return
+      const fields = slots.map((slot) => {
+        const role = roles[slot],
+          box = document.createElement("fieldset"),
+          legend = document.createElement("legend"),
+          msg = document.createElement("p")
+        box.className = "grid grid-cols-2 gap-2 rounded-lg border p-3 min-w-0"
+        legend.textContent = `${role} · ${fmt} · 编号 ${slot * 4}–${slot * 4 + 3}`
+        box.append(legend)
+        const inputs = ["横向", "纵向"].map((label) => {
+          const wrap = document.createElement("label"),
+            input = document.createElement("input")
+          wrap.textContent = label + " (mm)"
+          input.type = "number"
+          input.min = "1"
+          input.max = "1000"
+          input.step = "any"
+          input.inputMode = "decimal"
+          input.required = true
+          input.setAttribute("aria-label", role + " " + label + "中心距（毫米）")
+          input.className = "mt-1 w-full min-w-0 rounded-md border bg-background p-2"
+          wrap.append(input)
+          box.append(wrap)
+          return input
+        })
+        msg.className = "col-span-2 text-xs"
+        box.append(msg)
+        rows.append(box)
+        return { role, inputs, msg }
+      })
+      const points: Pt[] = [],
+        lengths: HTMLInputElement[] = []
+      const invalidate = clearSheetPreview
+      photo.tabIndex = -1
+      const draw = () => {
+        const src = wb.sourceCanvas
+        if (!src || !src.width || !src.height) return
+        const k = Math.min(1, 1600 / Math.max(src.width, src.height))
+        photo.width = Math.max(1, Math.round(src.width * k))
+        photo.height = Math.max(1, Math.round(src.height * k))
+        const ctx = photo.getContext("2d")!
+        ctx.drawImage(src, 0, 0, photo.width, photo.height)
+        const r = Math.max(3, photo.width / 110)
+        points.forEach(([x, y], i) => {
+          const u = (x * photo.width) / src.width,
+            v = (y * photo.height) / src.height
+          ctx.fillStyle = "#052638"
+          ctx.strokeStyle = "#ffde55"
+          ctx.lineWidth = r / 3
+          if (i % 2) {
+            const [a, b] = points[i - 1]
+            ctx.beginPath()
+            ctx.moveTo((a * photo.width) / src.width, (b * photo.height) / src.height)
+            ctx.lineTo(u, v)
+            ctx.stroke()
+          }
+          ctx.beginPath()
+          ctx.arc(u, v, r, 0, Math.PI * 2)
+          ctx.fill()
+          ctx.stroke()
+          ctx.fillStyle = "#fff"
+          ctx.textAlign = "center"
+          ctx.textBaseline = "middle"
+          ctx.font = `bold ${r * 1.45}px sans-serif`
+          ctx.fillText(String(Math.floor(i / 2) + 1), u, v)
+        })
+        undo.disabled = !points.length
+        prompt.textContent =
+          points.length === 8 ? "已选 4 条线" : points.length % 2 ? "请点另一端" : "点选下一条线的起点"
+      }
+      const originals: Pt[] = [],
+        initialRadius: number[] = [],
+        radius: number[] = []
+      // 点击坐标每轴最多偏移一个 CSS 像素的情景；比原片像素更细的显示不等于更高测量精度。
+      const clickRadius = (w: number, h: number, rect: DOMRect) =>
+        Math.max(1, Math.hypot(w / rect.width, h / rect.height))
+      function detail() {
+        const src = wb.sourceCanvas,
+          i = select.selectedIndex,
+          p = points[i]
+        if (!fine.open || !p || !src?.width) return
+        const z = Number(zoom.value),
+          size = 320,
+          c = size / 2
+        lens.width = lens.height = size
+        const g = lens.getContext("2d")!
+        g.imageSmoothingEnabled = false
+        g.fillStyle = "#334155"
+        g.fillRect(0, 0, size, size)
+        g.drawImage(src, c - p[0] * z, c - p[1] * z, src.width * z, src.height * z)
+        for (const [color, width] of [
+          ["#111", 3],
+          ["#ffde55", 1],
+        ] as const) {
+          g.strokeStyle = color
+          g.lineWidth = width
+          g.beginPath()
+          for (const s of [-1, 1]) {
+            g.moveTo(c + s * 4, c)
+            g.lineTo(c + s * 35, c)
+            g.moveTo(c, c + s * 4)
+            g.lineTo(c, c + s * 35)
+          }
+          g.stroke()
+        }
+        pos.textContent = `原片 X ${p[0].toFixed(2)} · Y ${p[1].toFixed(2)} px · 核对半径 ${radius[i].toFixed(2)} px`
+      }
+      function syncPoints() {
+        select.replaceChildren(
+          ...points.map(
+            (_, i) => new Option(`线 ${1 + Math.floor(i / 2)} · ${i % 2 ? "终点" : "起点"}`, String(i)),
+          ),
+        )
+        select.selectedIndex = points.length - 1
+        fine.hidden = !points.length
+        if (!points.length) {
+          fine.open = false
+          lens.width = 0
+          pos.textContent = ""
+        }
+        detail()
+      }
+      function move(q: Pt, nextRadius?: number) {
+        const i = select.selectedIndex,
+          other = points[i ^ 1]
+        if (!points[i]) return
+        if (q[0] < 0 || q[1] < 0 || q[0] >= wb.imgW || q[1] >= wb.imgH || !q.every(Number.isFinite)) {
+          pos.textContent = "超出照片范围，端点未移动。"
+          return
+        }
+        if (other && Math.hypot(q[0] - other[0], q[1] - other[1]) < 3) {
+          pos.textContent = "两点太近，端点未移动。"
+          return
+        }
+        points[i] = q
+        if (nextRadius !== undefined) radius[i] = nextRadius
+        invalidate()
+        draw()
+        detail()
+      }
+      fine.ontoggle = detail
+      select.onchange = detail
+      zoom.onchange = detail
+      restore.onclick = () => move(originals[select.selectedIndex], initialRadius[select.selectedIndex])
+      lens.onclick = (e) => {
+        const rect = lens.getBoundingClientRect(),
+          p = points[select.selectedIndex]
+        if (!p || !rect.width || !rect.height) return
+        const k = Number(zoom.value)
+        move(
+          [
+            p[0] + (((e.clientX - rect.left) / rect.width - 0.5) * lens.width) / k,
+            p[1] + (((e.clientY - rect.top) / rect.height - 0.5) * lens.height) / k,
+          ],
+          clickRadius(lens.width / k, lens.height / k, rect),
+        )
+        lens.focus({ preventScroll: true })
+      }
+      lens.onkeydown = (e) => {
+        const dirs: Record<string, Pt> = {
+          ArrowLeft: [-1, 0],
+          ArrowRight: [1, 0],
+          ArrowUp: [0, -1],
+          ArrowDown: [0, 1],
+        }
+        const dir = dirs[e.key],
+          p = points[select.selectedIndex]
+        if (!dir || !p || e.ctrlKey || e.metaKey || e.altKey) return
+        e.preventDefault()
+        e.stopPropagation()
+        const k = e.shiftKey ? 0.1 : 1
+        move([p[0] + dir[0] * k, p[1] + dir[1] * k])
+      }
+      lines.ontoggle = () => {
+        if (lines.open) draw()
+      }
+      photo.onclick = (e) => {
+        const rect = photo.getBoundingClientRect()
+        if (!rect.width || !rect.height || points.length >= 8) return
+        const q: Pt = [
+          ((e.clientX - rect.left) * wb.imgW) / rect.width,
+          ((e.clientY - rect.top) * wb.imgH) / rect.height,
+        ]
+        const last = points.at(-1)
+        if (points.length % 2 && last && Math.hypot(q[0] - last[0], q[1] - last[1]) < 3) {
+          prompt.textContent = "两点太近，请点另一端"
+          return
+        }
+        points.push(q)
+        originals.push(q)
+        const r = clickRadius(wb.imgW, wb.imgH, rect)
+        initialRadius.push(r)
+        radius.push(r)
+        syncPoints()
+        if (points.length % 2 === 0) appendLength()
+        invalidate()
+        draw()
+      }
+      function appendLength() {
+        const label = document.createElement("label"),
+          input = document.createElement("input")
+        label.textContent = `线 ${points.length / 2} 实测长度（mm） `
+        input.type = "number"
+        input.inputMode = "decimal"
+        input.min = "0.001"
+        input.step = "any"
+        input.required = true
+        input.className = "w-32 rounded-md border bg-background p-2"
+        input.oninput = invalidate
+        label.append(input)
+        list.append(label)
+        lengths.push(input)
+      }
+      undo.onclick = () => {
+        if (!points.length) return
+        if (points.length % 2 === 0) {
+          lengths.pop()
+          list.lastElementChild?.remove()
+        }
+        points.pop()
+        originals.pop()
+        initialRadius.pop()
+        radius.pop()
+        syncPoints()
+        invalidate()
+        draw()
+      }
+      type Issue = { index: number; kind: "over" | "worse" | "near"; end: number }
+      function advise(issues: Issue[], angles: number[], fitWorse: boolean) {
+        const next = el("sheetNextBtn"),
+          verdict = el("sheetVerdict")
+        const go = (message: string, label: string, action: () => void) => {
+          verdict.textContent = message + " 未应用到图纸。"
+          next.hidden = false
+          next.textContent = label
+          next.onclick = action
+        }
+        const focus = (node: HTMLElement) => {
+          node.focus({ preventScroll: true })
+          node.scrollIntoView({ block: "center" })
+        }
+        const conflict = issues.find((v) => v.kind === "over") ?? issues.find((v) => v.kind === "worse")
+        if (conflict || fitWorse) {
+          const reason = conflict
+            ? `线 ${conflict.index + 1} ${conflict.kind === "over" ? "预览超限" : "偏差变大"}，请检查纸张编号和实测值。`
+            : "角点拟合偏差增大，请检查标靶方向和实测值。"
+          go(reason, "检查标靶尺寸", () => focus(fields[0].inputs[0]))
+          return
+        }
+        const near = issues.find((v) => v.kind === "near")
+        if (near) {
+          go(`线 ${near.index + 1} 接近容差边界，建议重新点选。`, "放大复点", () => {
+            lines.open = true
+            fine.open = true
+            select.selectedIndex = near.end
+            detail()
+            focus(lens)
+          })
+          return
+        }
+        const independent = angles?.some((a) => angles.some((b) => Math.abs(Math.sin(a - b)) >= 0.5))
+        if (!lengths.length || !independent) {
+          const full = points.length >= 8
+          go(
+            !lengths.length
+              ? "还没有独立尺量，无法判断实际尺寸。"
+              : full
+                ? "核对线方向太近，请撤回最后一条并换个方向。"
+                : "还需核对另一方向，建议选一条近似垂直的长边。",
+            full ? "查看已选线" : "选择核对线",
+            () => {
+              lines.open = true
+              draw()
+              focus(full ? undo : photo)
+            },
+          )
+          return
+        }
+        verdict.textContent = "所选核对线的预览偏差在容差内。仅供核对，未应用到图纸。"
+      }
+      function compare(values: number[][], angles: number[], pick: number[][][], issues: Issue[]) {
+        if (!lengths.length) return "未选独立核对线，不能判断实际尺寸是否改善。"
+        if (values.length !== lengths.length) throw Error("核对结果缺失。")
+        const target = PlatePrecision.target
+        return [
+          `允许误差 ${target} mm · 按点选时的显示比例估算，最小半径为 1 个原片像素。仅反映选点影响，不含标定和尺量误差。`,
+          ...lengths.map((input, i) => {
+            const [a, b] = values[i],
+              v = input.valueAsNumber
+            if (!Number.isFinite(a) || !Number.isFinite(b)) throw Error("核对距离无效。 ")
+            const x = Math.abs(a - v),
+              y = Math.abs(b - v)
+            const limits = pick?.[i]
+            if (
+              !limits ||
+              limits.length !== 2 ||
+              limits.some((pair) => pair.length !== 2 || pair.some((k) => !Number.isFinite(k) || k <= 0))
+            )
+              throw Error("缺少选点影响数据，请重新加载工作台。")
+            const [[a0, a1], [b0, b1]] = limits,
+              dx = a0 + a1,
+              dy = b0 + b1
+            const classify = (err: number, r: number) =>
+              err - r > target ? "over" : err + r <= target ? "within" : "near"
+            const before = classify(x, dx),
+              after = classify(y, dy)
+            const outcome =
+              after === "near"
+                ? "接近容差边界，请放大复点"
+                : after === "over"
+                  ? before === "within"
+                    ? "新增超限"
+                    : before === "over"
+                      ? "仍超限"
+                      : "预览超限，原值临界，请放大复点"
+                  : before === "near"
+                    ? "预览在容差内，原值临界，请放大复点"
+                    : "预览在容差内"
+            const change =
+              y - dy > x + dx
+                ? "变差"
+                : x - dx > y + dy
+                  ? "改善"
+                  : Math.abs(y - x) < 1e-6
+                    ? "不变"
+                    : "变化可能受选点影响"
+            const end = 2 * i + Number((after === "near" ? b1 : a1) > (after === "near" ? b0 : a0))
+            if (after === "over") issues.push({ index: i, kind: "over", end })
+            else if (y - dy > x + dx) issues.push({ index: i, kind: "worse", end })
+            else if (after === "near" || before === "near") issues.push({ index: i, kind: "near", end })
+            const ceil = (z: number) => (Math.ceil(z * 1000) / 1000).toFixed(3)
+            return `线 ${i + 1} 实测 ${v} mm：标称 ${a.toFixed(3)} → 预览 ${b.toFixed(3)} mm；绝对偏差 ${x.toFixed(3)} → ${y.toFixed(3)} mm，${change} · ${outcome}。预览选点影响上限 ±${ceil(dy)} mm（起点 ${ceil(b0)}、终点 ${ceil(b1)}）。`
+          }),
+          lengths.length === 1
+            ? "只核对了一条线，请再核对另一方向。"
+            : angles?.some((a) => angles.some((b) => Math.abs(Math.sin(a - b)) >= 0.5))
+              ? "已选不同方向，仍需确认点位与尺量对应。"
+              : "核对线方向太接近，请增加一条接近垂直的长边。",
+        ].join("\n")
+      }
+      function check() {
+        const entries = []
+        for (const { role, inputs, msg } of fields) {
+          const [x, y] = inputs.map((i) => i.valueAsNumber)
+          const valid = inputs.every((i) => i.validity.valid)
+          const kx = x / width,
+            ky = y / height
+          const conflict = valid && Math.abs(ky / kx - 1) > 0.1
+          const ok = valid && !conflict
+          msg.textContent = ok
+            ? `横向 ×${kx.toFixed(5)} · 纵向 ×${ky.toFixed(5)}`
+            : conflict
+              ? "横纵比例相差超过 10%，请检查方向和单位。"
+              : inputs.some(
+                    (i) => i.validity.badInput || i.validity.rangeOverflow || i.validity.rangeUnderflow,
+                  )
+                ? "请输入 1–1000 毫米之间的数值。"
+                : "请填全横向和纵向中心距。"
+          if (ok) entries.push({ role, xMm: x, yMm: y })
+        }
+        save.disabled = entries.length !== fields.length
+        preview.disabled = save.disabled
+        remember.disabled = save.disabled
+        status.textContent = `已核对 ${entries.length}/${fields.length} 张 · 未应用到图纸`
+        return entries
+      }
+      for (const f of fields)
+        for (const input of f.inputs)
+          input.oninput = () => {
+            invalidate()
+            memory.textContent = forget.hidden
+              ? "尚未记住本次输入。"
+              : "修改尚未记住，保存项目仍保留上次记录。"
+            check()
+          }
+      check()
+      preview.onclick = () => {
+        const sheets = check()
+        if (preview.disabled) return
+        invalidate()
+        output.hidden = false
+        try {
+          if (points.length % 2 || lengths.some((i) => !i.validity.valid)) {
+            lines.open = true
+            throw Error("请选完两个端点并填写正数长度，或撤回未完成的点。 ")
+          }
+          const checks = lengths.map((_, i) => points.slice(i * 2, i * 2 + 2))
+          if (!window.wasm_bindgen.preview_sheet_xy) throw Error("当前引擎不支持预览，请重新打开新版工作台。")
+          const result = JSON.parse(
+            window.wasm_bindgen.preview_sheet_xy(
+              JSON.stringify({
+                format: fmt,
+                sheets,
+                markers: res.markers,
+                checks,
+                radii: lengths.map((_, i) => radius.slice(i * 2, i * 2 + 2)),
+              }),
+            ),
+          )
+          if (!result.ok) throw Error(result.error || "预览失败，请核对标靶。")
+          if (![result.x, result.y, result.before, result.after].every(Number.isFinite))
+            throw Error("预览数据无效。")
+          const issues: Issue[] = []
+          el("sheetBreakdown").textContent =
+            `参考纸 ${result.reference} 附近，原标称 100 mm：横向变为 ${result.x.toFixed(3)} mm，纵向变为 ${result.y.toFixed(3)} mm。角点拟合偏差 ${result.before.toFixed(3)} → ${result.after.toFixed(3)} px。${result.after > result.before + 0.001 ? "偏差增大，请复核输入。" : ""}仅比较纸距，不含镜头校正，不是样板尺寸或精度验收。未应用。\n${compare(result.checks ?? [], result.directions, result.pick, issues)}`
+          const conflict = sheetConflict(res, result.planes)
+          if (result.planes) setupPair(result.planes)
+          el("sheetNumbers").hidden = false
+          advise(issues, result.directions, result.after > result.before + 0.001)
+          const directions: number[] = result.directions ?? []
+          if (
+            !conflict &&
+            !issues.length &&
+            result.after <= result.before + 0.001 &&
+            directions.length === lengths.length &&
+            directions.some((a) => directions.some((b) => Math.abs(Math.sin(a - b)) >= 0.5))
+          ) {
+            const remembered = () => {
+              if (!file) return false
+              const draft = review.sheetDraft(file)
+              return (
+                draft?.format === fmt &&
+                draft.sheets.length === sheets.length &&
+                sheets.every((s) =>
+                  draft.sheets.some((d) => d.role === s.role && s.xMm === d.xMm && s.yMm === d.yMm),
+                )
+              )
+            }
+            if (remembered())
+              prepareCopy(res, result.planes, remembered, {
+                version: 1,
+                width: wb.imgW,
+                height: wb.imgH,
+                lines: lengths.map((field, i) => ({
+                  a: points[2 * i],
+                  b: points[2 * i + 1],
+                  radii: [radius[2 * i], radius[2 * i + 1]],
+                  mm: field.valueAsNumber,
+                })),
+              })
+            else el("sheetVerdict").textContent += " 要生成独立副本，请记住本图纸距后再预览。"
+          }
+          if (conflict) {
+            const verdict = el("sheetVerdict")
+            verdict.textContent = `仅供对照：${conflict} ${verdict.textContent}`
+          }
+        } catch (e) {
+          el("sheetVerdict").textContent = (e instanceof Error ? e.message : "无法预览。") + " 原图未变。"
+        }
+      }
+      const file = wb.sourceFile
+      if (!file) return
+      const stored = review.sheetDraft(file)
+      const write = (draft?: import("./batch-review.ts").SheetDraft) => {
+        if (wb.res !== res || window.PlateStudio.busy() || !review.rememberSheet(file, draft)) {
+          memory.textContent = "照片或任务已变化，请稍后重试。"
+          return
+        }
+        invalidate()
+        forget.hidden = !draft
+        memory.textContent = draft
+          ? "已记住，保存项目后可恢复。未应用到图纸。"
+          : "已移除，重新保存项目后生效。"
+      }
+      remember.onclick = () => {
+        const entries = check()
+        if (!remember.disabled) write({ version: 1, applied: false, format: fmt, sheets: entries })
+      }
+      forget.onclick = () => write()
+      if (stored) {
+        forget.hidden = false
+        if (
+          stored.format !== fmt ||
+          stored.sheets.length !== fields.length ||
+          fields.some((f) => !stored.sheets.some((s) => s.role === f.role))
+        )
+          memory.textContent = "记录与当前版式或编号不同，未填入。请按原片重新核对。"
+        else {
+          for (const f of fields) {
+            const s = stored.sheets.find((s) => s.role === f.role)!
+            f.inputs[0].value = String(s.xMm)
+            f.inputs[1].value = String(s.yMm)
+          }
+          memory.textContent = "已恢复本图纸距，按原片角标重新预览。未应用到图纸。"
+          const savedCopy = review.copyInput(file)
+          if (savedCopy && savedCopy.width === wb.imgW && savedCopy.height === wb.imgH) {
+            for (const line of savedCopy.lines) {
+              for (const [i, p] of [line.a, line.b].entries()) {
+                points.push([...p])
+                originals.push([...p])
+                radius.push(line.radii[i])
+                initialRadius.push(line.radii[i])
+              }
+              appendLength()
+              lengths.at(-1)!.value = String(line.mm)
+            }
+            syncPoints()
+            memory.textContent = "已从副本恢复核对线和纸距。请检查重算结果后生成校正副本；常规导出仍为原图。"
+          }
+          check()
+          preview.click()
+        }
+      }
+      save.onclick = () => {
+        const sheets = check()
+        if (save.disabled) return
+        const a = document.createElement("a")
+        a.download = "plate-sheet-check.json"
+        a.href = URL.createObjectURL(
+          new Blob([JSON.stringify({ version: 1, applied: false, format: fmt, sheets }, null, 2)], {
+            type: "application/json",
+          }),
+        )
+        a.click()
+        setTimeout(() => URL.revokeObjectURL(a.href), 30000)
+      }
+    }
+  }
+  function quickGuide(res: Analysis) {
+    const btn = el("quickReviewBtn"),
+      guide = el("quickGuide"),
+      scale = res.printScale
+    const multi = res.multitarget?.sheets?.length !== 1
+    const stale = !!scale && scale.mode !== scaleMode()
+    const needsScale = !multi && (stale || scale?.approximate || scale?.classification === "ambiguous")
+    const incomplete = !PlatePrecision.closed(wb)
+    const uncorrected = multi && scale?.mode.startsWith("measured:")
+    const action = stale ? "重新标定" : needsScale ? "核对打印比例" : incomplete ? "点选样板" : "核对尺寸"
+    btn.textContent = action
+    guide.textContent = stale
+      ? "设置已更改，当前图仍使用原比例。"
+      : needsScale
+        ? "打印比例不确定。请量一下标靶横、纵中心距，再重新标定。"
+        : (uncorrected ? "多靶未应用单纸实测比例。" : "") +
+          (incomplete
+            ? "外框还没闭合。点选样板内部，或手动画出缺边。"
+            : "已摊平。先核对一条横边和一条纵边，再导出图纸。")
+    btn.onclick = () => {
+      if (stale) {
+        el("wbRedetectTopBtn").click()
+        return
+      }
+      if (needsScale) {
+        const pane = el("wbCalibration")
+        pane.open = true
+        const field = el("printMode")
+        field.focus()
+        pane.scrollIntoView({ block: "center" })
+        return
+      }
+      if (incomplete) {
+        document.querySelector<HTMLButtonElement>("[data-tool=template]")?.click()
+        el("wbStage").scrollIntoView({ block: "center" })
+        return
+      }
+      const details = document.getElementById("dimensionCheck") as HTMLDetailsElement
+      details.open = true
+      details.querySelector("summary")?.focus()
+      details.scrollIntoView({ block: "center" })
+    }
+  }
   function showCompleted(res: Analysis, elapsed: number, measure: Measure) {
+    quickGuide(res)
     const risk = precisionRiskLevel(res)
     const warning =
       risk === "high"
@@ -867,7 +1828,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     const node = el("photoFeedback")
     setFeedback(
       node,
-      `识别完成 · 已摊平至工作台 · ${Math.round(elapsed)} ms${warning} · ${measure.short}`,
+      `${elapsed === 0 ? "已恢复本批次结果" : `识别完成 · 已摊平至工作台 · ${Math.round(elapsed)} ms`}${warning} · ${measure.short}`,
       kind,
     )
     node.dataset.completed = "true"
@@ -960,8 +1921,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     if (el("photoFeedback").dataset.completed && wb.lastSummaryArgs?.res === res)
       showCompleted(res, wb.lastSummaryArgs.elapsed, measure)
     if (res.printScale)
-      el("scaleNote").textContent =
-        res.printScale.note + " · 比例 ×" + res.printScale.factor.toFixed(5) + "。修改后点重新标定。"
+      el("scaleNote").textContent = PlatePrintScale.describe(res.printScale) + "。修改后点重新标定。"
     notes.push.apply(notes, measure.reasons)
     if (!res.printScale?.approximate && summary.paper.format && summary.paper.format !== state.selected) {
       notes.push(
@@ -1257,7 +2217,11 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
             maxSide: 540,
           }),
         )
-        if (res.accuracy && res.printScale && (res.printScale.factor !== 1 || res.printScale.approximate)) {
+        if (
+          res.accuracy &&
+          res.printScale &&
+          (res.printScale.factor !== 1 || (res.printScale.factorY ?? 1) !== 1 || res.printScale.approximate)
+        ) {
           // 保留 WASM 在名义坐标系中的估值，按实际比例换算为单独的几何参考。
           res.accuracy.print_warning = res.printScale.approximate
             ? "纸边推算比例，请实测中心距复核"
@@ -1745,6 +2709,9 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     })
   }
   function wbRender() {
+    const end = endSheetTrial
+    endSheetTrial = undefined
+    end?.()
     pointerDirty = false
     if (!wb.ready || !wb.H || !wb.overlay || !wb.glCanvas) return
     var gl = wb.gl,
@@ -2355,6 +3322,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     wb.nominalView = sx === 1 && sy === 1 ? baseView.nominal : null
   }
   function renderOutline() {
+    if (wb.H && wb.res) quickGuide(wb.res)
     refreshDimensions()
     const host = el("dimensionCheck") as HTMLDetailsElement,
       points = pointsOf()
@@ -2704,6 +3672,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     wbSync()
   }
   function wbSync() {
+    if (pairJob || !el("sheetPreview").hidden) clearSheetPreview()
     editEpoch++
     syncProjection()
     var a = wb.lastSummaryArgs
@@ -3502,6 +4471,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     h: number,
     sourceFile?: File,
     packet?: Packet,
+    cached = false,
   ) {
     // 同一张照片「重绘识别 / 调焦距复算」时保留手工标注、裁剪与图层开关；换照片才重置
     window.PlateStudio.invalidate()
@@ -3534,6 +4504,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
           (wb.res?.printScale?.factorY ?? wb.res?.printScale?.factor ?? 1),
       )
     wb.res = res
+    resetSheetCheck(res)
     if (!sameFile) delete wb.auto.audit
     wb.fileName = fileName || ""
     wb.imgW = w
@@ -3657,6 +4628,10 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     wbFit(sameFile)
     wbSetTool("browse")
     wbUpdateCounts()
+    if (cached) {
+      setFeedback(el("wbFeedback"), "已复用本批次的标定和图纸。", "info")
+      return
+    }
     if (sameFile && wb.auto.modified) {
       setFeedback(el("wbFeedback"), "已重新摊平，保留已编辑线段。若需替换，请执行自动提取。", "info")
       wbSync()
@@ -3693,7 +4668,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       if (out.bitmap && out.bitmap.close) out.bitmap.close()
       setFeedback(
         fb,
-        "未能识别有效角标：" +
+        "未能识别有效角标。请把标靶贴平，拍全四个角标，避开反光后重新选照片。原因：" +
           (res.layout_error || res.multitarget_error || "缺少摊平几何") +
           "。工作台未更新。",
         "error",
@@ -3709,7 +4684,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     wb.lastSummaryArgs = { res: res, elapsed: elapsed, selected: state.selected, thickness: thickness }
     wb.lastSummary = null
     try {
-      wbLoad(res, out.bitmap, file.name, w, h, file, out.packet)
+      wbLoad(res, out.bitmap, file.name, w, h, file, out.packet, out.cached)
       delete out.packet
     } catch (error) {
       wb.lastSummaryArgs = previousArgs
@@ -3724,6 +4699,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     return true
   }
   function clearWorkbench() {
+    resetSheetCheck()
     nextPhotoTicket()
     baseView = null
     currentModel = outerModel({})
@@ -3805,7 +4781,11 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
   var photoTicket = 0
   async function analyzePhotoFile(
     file: File,
-    opts?: { keepBatch?: boolean; profile?: CameraProfile | null },
+    opts?: {
+      keepBatch?: boolean
+      profile?: CameraProfile | null
+      cached?: import("./batch-review.ts").BatchRow
+    },
   ) {
     opts = opts || {}
     var fb = el("photoFeedback")
@@ -3851,6 +4831,26 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       var focal = { value: prep.focalValue, source: prep.source }
       el("photoRow").hidden = false
       el("photoThumb").src = url
+      const cached = opts.cached
+      if (
+        cached?.res?.ok &&
+        cached.file === file &&
+        cached.snapshot &&
+        cached.imgW === prep.width &&
+        cached.imgH === prep.height &&
+        cached.res.printScale?.mode === scaleMode()
+      ) {
+        const restored: Result = {
+          cached: true,
+          result: structuredClone(cached.res) as Analysis,
+          width: prep.width,
+          height: prep.height,
+          bitmap: prep.bitmap,
+          elapsedMs: 0,
+        }
+        renderAnalysis(restored, file, thickness, focal)
+        return restored
+      }
       setFeedback(fb, "正在运行角标识别、A3/A4 版式判定与多靶联合求解…", "info")
       await new Promise(function (r) {
         setTimeout(r, 30)
@@ -3911,7 +4911,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     } catch (_) {
       /* 禁用存储时仅本次有效 */
     }
-    el("paperSection").open = state.firstVisit
+    el("paperSection").open = false
     el("advancedSection").open = false
     el("paperSection").addEventListener("toggle", function () {
       if (!el("paperSection").open) el("downloadMenu").hidden = true
@@ -3970,12 +4970,13 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     })
 
     function scaleChanged() {
+      clearSheetPreview()
       setScaleMode(scaleMode())
+      if (wb.H && wb.res) quickGuide(wb.res)
       if (wb.H && wb.res?.printScale?.mode !== scaleMode())
         el("scaleNote").textContent = "当前图仍使用上次比例，请先点重新标定，再保存或导出。"
       else if (wb.H && wb.res?.printScale)
-        el("scaleNote").textContent =
-          wb.res.printScale.note + " · 比例 ×" + wb.res.printScale.factor.toFixed(5)
+        el("scaleNote").textContent = PlatePrintScale.describe(wb.res.printScale)
     }
     el("printMode").addEventListener("change", scaleChanged)
     el("printedSpanY").addEventListener("input", scaleChanged)
@@ -3995,8 +4996,34 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       setScaleMode,
       finishDraft,
     })
-    window.PlateStudio.init({ wb, review, el })
+    window.PlateStudio.init({
+      wb,
+      review,
+      el,
+      async verifyBare(file, width, height) {
+        if (file.size > 80 * 1024 * 1024 || width * height > 50000000) throw Error("补拍照片过大")
+        const engine = await ensureWasm(),
+          bitmap = await loadBitmap(file)
+        if (bitmap.width !== width || bitmap.height !== height) {
+          bitmap.close?.()
+          throw Error("补拍尺寸或方向不同，请使用相同机位、相同焦段和分辨率。")
+        }
+        const out = await decodeAndAnalyze(file, engine, null, bitmap, null, true)
+        try {
+          if (!out.result.ok || !Array.isArray(out.result.markers))
+            throw Error("无法检查补拍标靶，请重新拍摄。")
+          if (out.result.markers.length) throw Error("补拍仍检测到标靶，请移除全部靶纸后重拍。")
+        } finally {
+          out.bitmap.close?.()
+        }
+      },
+    })
+    for (const name of ["plate-regroup", "plate-close", "plate-revised", "plate-reset"])
+      el("batchReview").addEventListener(name, clearSheetPreview)
+    for (const id of ["fusionOpen", "copyOpen", "bareOpen"])
+      el(id).addEventListener("click", clearSheetPreview)
     window.PlatePrecision.bind(function () {
+      clearSheetPreview()
       // 只重算展示和筛选，不调用 wbSync（否则会把照片标成已编辑）。
       if (wb.lastSummaryArgs && wb.H) {
         var a = wb.lastSummaryArgs
@@ -4218,6 +5245,11 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       if (e.button === 1) e.preventDefault()
     })
     gc.addEventListener("mousedown", function (e) {
+      if (endSheetTrial) {
+        e.preventDefault()
+        wbRender()
+        return
+      }
       if (!wb.H) return
       e.preventDefault()
       var px = localPx(e),
@@ -4348,6 +5380,12 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     document.addEventListener("keydown", function (e) {
       var tag = e.target instanceof Element ? e.target.tagName : ""
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return
+      if (
+        (e.code === "Space" || e.key === "Enter") &&
+        (tag === "SUMMARY" ||
+          (tag === "BUTTON" && e.target instanceof Element && e.target.closest("#fusionPanel")))
+      )
+        return
       if (
         review?.busy() ||
         !wb.H ||

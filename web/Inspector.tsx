@@ -27,7 +27,7 @@ function PhotoImport() {
           <Camera aria-hidden="true" />
           导入照片
         </CardTitle>
-        <CardDescription>单张开始制图，多张进入批量复核。</CardDescription>
+        <CardDescription>单张直接测量，不用先填参数。多张照片进入批量复核。</CardDescription>
         <CardAction>
           <Badge variant="secondary" id="wasmPill" className="pill info" role="status">
             WASM：未初始化
@@ -47,17 +47,33 @@ function PhotoImport() {
             <EmptyMedia variant="icon">
               <CloudUpload aria-hidden="true" />
             </EmptyMedia>
-            <EmptyTitle>拖放照片，或点击选择</EmptyTitle>
+            <EmptyTitle>拖入照片，或点击选择</EmptyTitle>
             <EmptyDescription>JPG、PNG、WebP · 每张不超过 80 MB</EmptyDescription>
           </EmptyHeader>
           <Button asChild size="sm">
             <span>
               <ImagePlus data-icon="inline-start" aria-hidden="true" />
-              选择照片
+              选照片开始测量
             </span>
           </Button>
         </Empty>
         <Input hidden multiple type="file" id="photoInput" accept="image/*" aria-label="选择一张或多张照片" />
+        <details className="text-sm text-muted-foreground">
+          <summary className="cursor-pointer font-medium text-foreground">
+            多图精测、高清去靶，怎么拍？
+          </summary>
+          <p className="mt-2">
+            <strong>精确测量：</strong>
+            样板和标靶保持不动，换角度拍摄。可一次选多张，识别后只把同一样板的照片合组。
+          </p>
+          <p className="mt-2">
+            <strong>高清复制：</strong>
+            固定手机和样板，先拍带靶图，再移走靶纸补拍。先导入带靶图，再点「固定机位无靶补拍」。
+          </p>
+          <p className="mt-2">
+            如果要换角度，每张都要拍到标靶。移动靶纸露出遮挡处，保留共同纹理，合组后点「高清复制」。
+          </p>
+        </details>
         <p className="feedback" id="photoFeedback" role="status" aria-live="polite" />
         <div className="photo-row" id="photoRow" hidden>
           <figure className="photo-thumb">
@@ -101,10 +117,10 @@ function PhotoImport() {
 function PaperSettings() {
   return (
     <Card className="paper-card">
-      <details id="paperSection" className="inspector-fold" open>
+      <details id="paperSection" className="inspector-fold">
         <summary>
           <Target aria-hidden="true" />
-          标靶设置与下载
+          纸张规格与更多标靶
           <ChevronDown className="fold-icon" aria-hidden="true" />
         </summary>
         <CardContent className="flex flex-col gap-4">
@@ -201,6 +217,9 @@ function PaperSettings() {
         </CardContent>
       </details>
       <Separator />
+      <p className="px-5 pt-4 text-sm">
+        还没有标靶？下载后按 <strong>100% 实际大小</strong> 打印，不要选“适合页面”。
+      </p>
       <div className="paper-shortcut">
         <Badge variant="secondary" id="specBadge" className="pill ok">
           默认 A4 单布靶

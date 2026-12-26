@@ -227,6 +227,166 @@ fn analyze_markers(
     serde_json::to_string(&a).unwrap_or_default()
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MeasuredSheet {
+    role: String,
+    x_mm: f64,
+    y_mm: f64,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewInput {
+    format: plate_core::paper::PaperFormat,
+    markers: Vec<MarkerDetection>,
+    sheets: Vec<MeasuredSheet>,
+    #[serde(default)]
+    checks: Vec<[(f64, f64); 2]>,
+    #[serde(default)]
+    radii: Option<Vec<[f64; 2]>>,
+}
+// 原片半径 radius px 圆盘内的位移上界。逆单应在 p+δ 的增量为 Jδ/(1+c·δ)。
+fn pixel_bound(h: [[f64; 3]; 3], (x, y): (f64, f64), radius: f64) -> Option<f64> {
+    if !radius.is_finite() || radius < 1.0 {
+        return None;
+    }
+    let dot = |r: [f64; 3]| r[0] * x + r[1] * y + r[2];
+    let z = dot(h[2]);
+    let margin = z.abs() - radius * h[2][0].hypot(h[2][1]);
+    if margin <= 1e-12 {
+        return None;
+    }
+    let row = |r: [f64; 3]| {
+        let q = dot(r) / z;
+        (r[0] - q * h[2][0], r[1] - q * h[2][1])
+    };
+    let (a, b) = row(h[0]);
+    let (c, d) = row(h[1]);
+    // 2×2 矩阵最大奇异值。
+    let bound = radius * ((a + d).hypot(b - c) + (a - d).hypot(b + c)) / (2.0 * margin);
+    (bound.is_finite() && bound > 0.).then_some(bound)
+}
+fn pick_bounds(s: &MultiTargetSolution, pair: [(f64, f64); 2], r: [f64; 2]) -> Option<[f64; 2]> {
+    let inv = s.homography().try_inverse()?;
+    let rows = std::array::from_fn(|i| std::array::from_fn(|j| inv[(i, j)]));
+    Some([
+        pixel_bound(rows, pair[0], r[0])?,
+        pixel_bound(rows, pair[1], r[1])?,
+    ])
+}
+fn preview_xy(input: &str) -> Result<serde_json::Value, &'static str> {
+    use plate_core::layout::SheetRole;
+    use plate_core::multitarget::{solve_multitarget_measured, solve_multitarget_with_format};
+    if input.len() > 65536 {
+        return Err("角标数据过大，请重新识别");
+    }
+    let data: PreviewInput = serde_json::from_str(input).map_err(|_| "角标或实测记录不完整")?;
+    let ds = &data.markers;
+    let mut seen = std::collections::BTreeSet::new();
+    if !(2..=5).contains(&data.sheets.len())
+        || !(4..=20).contains(&ds.len())
+        || ds.iter().any(|m| {
+            !(0..20).contains(&m.id)
+                || !seen.insert(m.id)
+                || m.corners_px
+                    .iter()
+                    .any(|&(x, y)| x.abs() > 1e6 || y.abs() > 1e6)
+        })
+    {
+        return Err("角标重复或范围异常，请检查标靶编号");
+    }
+    let paper = identify_paper_format(ds);
+    if paper.ambiguous || paper.format != data.format {
+        return Err("纸张版式不一致，请重新识别");
+    }
+    let mut spans = Vec::new();
+    for s in data.sheets {
+        let role = match s.role.as_str() {
+            "TL" => SheetRole::TopLeft,
+            "TR" => SheetRole::TopRight,
+            "BL" => SheetRole::BottomLeft,
+            "BR" => SheetRole::BottomRight,
+            "C" => SheetRole::Center,
+            _ => return Err("未知标靶编号"),
+        };
+        spans.push((role, s.x_mm, s.y_mm));
+    }
+    let nominal =
+        solve_multitarget_with_format(ds, Some(data.format)).map_err(|_| "原始标定不可用")?;
+    let candidate = solve_multitarget_measured(ds, data.format, &spans)
+        .map_err(|_| "请逐张检查标靶编号和实测中心距")?;
+    if nominal.reference_role != candidate.reference_role
+        || nominal.excluded_markers != candidate.excluded_markers
+        || [&nominal, &candidate].into_iter().any(|s| {
+            !s.rms_px.is_finite()
+                || s.sheets.len() != spans.len()
+                || s.sheets
+                    .iter()
+                    .any(|p| p.rotation_ambiguous || p.markers_used.len() < 2)
+        })
+    {
+        return Err("两次使用的角标或参考纸不同，请拍全标靶重试");
+    }
+    let convert = |x, y| {
+        candidate
+            .px_to_plane(nominal.plane_to_px((x, y)))
+            .ok_or("坐标转换失败")
+    };
+    let length = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let x = length(convert(50., 140.)?, convert(150., 140.)?);
+    let y = length(convert(100., 90.)?, convert(100., 190.)?);
+    if !x.is_finite() || !y.is_finite() || x <= 0. || y <= 0. {
+        return Err("投影异常，请重新拍摄");
+    }
+    // 只在解算完成后投影独立像素端点。核对线和实际长度均不参与拟合。
+    if data.checks.len() > 32 {
+        return Err("核对线过多");
+    }
+    let mut checks = Vec::new();
+    let mut directions = Vec::new();
+    let mut pick = Vec::new();
+    if data.radii.as_ref().is_some_and(|r| {
+        r.len() != data.checks.len() || r.iter().flatten().any(|x| !x.is_finite() || *x < 1.0)
+    }) {
+        return Err("选点半径无效");
+    }
+    for (index, [a, b]) in data.checks.into_iter().enumerate() {
+        let radius = data.radii.as_ref().map_or([1.0; 2], |r| r[index]);
+        if a == b
+            || [a, b]
+                .iter()
+                .any(|&(x, y)| !(0.0..=1e6).contains(&x) || !(0.0..=1e6).contains(&y))
+        {
+            return Err("核对端点无效");
+        }
+        let dist = |s: &MultiTargetSolution| -> Option<f64> {
+            let d = length(s.px_to_plane(a)?, s.px_to_plane(b)?);
+            (d.is_finite() && d > 0.).then_some(d)
+        };
+        let p = nominal.px_to_plane(a).ok_or("起点不可投影")?;
+        let q = nominal.px_to_plane(b).ok_or("终点不可投影")?;
+        directions.push((q.1 - p.1).atan2(q.0 - p.0));
+        pick.push([
+            pick_bounds(&nominal, [a, b], radius).ok_or("原图端点靠近投影边界")?,
+            pick_bounds(&candidate, [a, b], radius).ok_or("预览端点靠近投影边界")?,
+        ]);
+        checks.push([
+            dist(&nominal).ok_or("名义投影无效")?,
+            dist(&candidate).ok_or("实测投影无效")?,
+        ]);
+    }
+    Ok(
+        serde_json::json!({"ok":true,"planes":[nominal.plane_to_image,candidate.plane_to_image],"checks":checks,"pick":pick,"directions":directions,"reference":nominal.reference_code,"before":nominal.rms_px,"after":candidate.rms_px,"x":x,"y":y}),
+    )
+}
+/// 仅比较同一组原始角点，不写入工作台标定或叠加镜头模型。
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn preview_sheet_xy(input: &str) -> String {
+    preview_xy(input)
+        .unwrap_or_else(|error| serde_json::json!({"ok":false,"error":error}))
+        .to_string()
+}
+
 /// 灰度图全流程分析（decode → layout → paper format → multitarget → selfcal[f_px]）。
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn analyze_gray(gray: &[u8], width: u32, height: u32, f_px: Option<f64>) -> String {
@@ -259,6 +419,30 @@ pub fn plate_wasm_version() -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pixel_radius_bound_covers_skew_and_perspective() {
+        let affine = [[0.25, 0., 0.], [0., 0.5, 0.], [0., 0., 1.]];
+        assert_eq!(pixel_bound(affine, (0., 0.), 1.), Some(0.5));
+        let h = [[0.4, 0.2, 13.], [-0.1, 0.5, 22.], [0.001, -0.002, 1.]];
+        let project = |x: f64, y: f64| {
+            let row = |r: [f64; 3]| r[0] * x + r[1] * y + r[2];
+            (row(h[0]) / row(h[2]), row(h[1]) / row(h[2]))
+        };
+        for (x, y) in [(0., 0.), (200., 300.), (300., 610.)] {
+            let (u, v) = project(x, y);
+            for radius in [1., 2.5, 8.] {
+                let bound = pixel_bound(h, (x, y), radius).unwrap();
+                for k in 0..360 {
+                    let (s, c) = f64::from(k).to_radians().sin_cos();
+                    let (a, b) = project(x + radius * c, y + radius * s);
+                    assert!((a - u).hypot(b - v) <= bound + 1e-9)
+                }
+            }
+        }
+        assert!(pixel_bound(h, (0., 499.5), 1.).is_none());
+        assert!(pixel_bound(h, (0., 498.), 3.).is_none());
+        assert!(pixel_bound(affine, (0., 0.), 0.5).is_none());
+    }
     #[test]
     fn rgba_to_gray_uses_rec601_weights() {
         assert_eq!(rgba_to_gray(&[255, 0, 0, 255]), vec![76]);

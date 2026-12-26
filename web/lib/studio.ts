@@ -1,5 +1,6 @@
 // 组内操作始终以原始观测为输入，融合预览不覆盖任何源照片。
 import { reviewEvidence, digestPhoto } from "./observation-review.ts"
+import { describeAsync, matchAsync } from "./feature-tasks.ts"
 import { readAnchorHistory } from "./anchor-history.ts"
 import { checkPlanReferences } from "./plan-references.ts"
 export const PlateStudio = (function () {
@@ -72,6 +73,7 @@ export const PlateStudio = (function () {
   }
   type Settings = Record<"ortho" | "endpointSnap" | "snap" | "grid", boolean>
   interface StudioOptions {
+    verifyBare: (file: File, width: number, height: number) => Promise<void>
     wb: Settings & { sourceFile: File | null }
     review: ReturnType<typeof createPlateReview>
     el: (id: string) => HTMLElement
@@ -144,7 +146,10 @@ export const PlateStudio = (function () {
   function releaseViews(container: Element) {
     container.querySelectorAll("canvas").forEach(releaseCanvas)
   }
+  let panelEvents = new AbortController()
   function invalidate() {
+    panelEvents.abort()
+    panelEvents = new AbortController()
     epoch++
     analysis?.abort()
     analysis = null
@@ -173,6 +178,7 @@ export const PlateStudio = (function () {
       if (!(e instanceof DOMException && e.name === "AbortError")) info(errorText(e), true)
     } finally {
       active = false
+      panel.dispatchEvent(new Event("plate-idle"))
     }
   }
   function all() {
@@ -236,7 +242,7 @@ export const PlateStudio = (function () {
     }
     return list
   }
-  function project(m: Raster, p: Point): Point {
+  function project(m: Pick<Raster, "bounds" | "mmPerPx">, p: Point): Point {
     return [(p[0] - m.bounds.minX) / m.mmPerPx, (p[1] - m.bounds.minY) / m.mmPerPx]
   }
   function annotate(m: Raster, drawing: Drawing, labels = false) {
@@ -276,28 +282,40 @@ export const PlateStudio = (function () {
       c.toBlob((b) => (b ? resolve(b) : reject(Error("无法生成 PNG"))), "image/png"),
     )
   function fromMosaic(group: Photo[], result: Solution, m: Mosaic) {
-    const { minX, minY } = m.bounds,
-      k = m.mmPerPx
     const sheets = group.flatMap((r) => {
       const { cos: c, sin: s, tx, ty } = result.transforms[r.index]
       return r.sheets.map((poly) => poly.map(([x, y]): Point => [x * c - y * s + tx, x * s + y * c + ty]))
     })
-    const auto: Auto | null = PlateTemplateExtract.autoDetect({
-      sourceCanvas: m.canvas,
-      sheets,
-      imagePlaneBounds: m.bounds,
-      H: [
-        [1 / k, 0, -minX / k],
-        [0, 1 / k, -minY / k],
-        [0, 0, 1],
-      ],
-    })
+    result.auto = extractRaster(m, sheets, false)
+    result.segments = { outer: [], inner: [] }
+  }
+  function extractRaster(m: Raster, sheets: Point[][], strict: boolean) {
+    const { minX, minY } = m.bounds,
+      k = m.mmPerPx
+    const auto: Auto | null = PlateTemplateExtract.autoDetect(
+      {
+        sourceCanvas: m.canvas,
+        sheets,
+        imagePlaneBounds: m.bounds,
+        H: [
+          [1 / k, 0, -minX / k],
+          [0, 1 / k, -minY / k],
+          [0, 0, 1],
+        ],
+      },
+      { cleanMosaic: strict },
+    )
     if (!auto || !PlatePrecision.closed({ auto }))
       throw Error("已对齐，但未提取到完整闭合轮廓。请检查重叠区或改用完整主图。")
+    if (strict) {
+      const area = Math.abs(auto.outer.reduce((sum, [[x, y], [u, v]]) => sum + x * v - u * y, 0)) / 2
+      if (!Number.isFinite(area) || area < 0.05 * m.canvas.width * m.canvas.height * k * k)
+        throw Error("候选外框可能只是局部图案，请检查底图或改用主图手绘。")
+    }
     // 外框不得跨越拼接底图的未覆盖空洞。
     const { width: w, height: h } = m.canvas,
       rgba = context(m.canvas).getImageData(0, 0, w, h).data
-    for (const edge of auto.outer) {
+    for (const edge of strict ? auto.outer.concat(auto.inner) : auto.outer) {
       const [[x, y], [u, v]] = edge.map((p) => project(m, p)),
         n = Math.ceil(Math.hypot(u - x, v - y))
       if (!Number.isFinite(n) || n <= 0 || n > 2 * (w + h)) throw Error("外框线段退化或超出拼接区域")
@@ -306,10 +324,95 @@ export const PlateStudio = (function () {
           b = Math.floor(y + ((v - y) * i) / n)
         if (a < 1 || a >= w - 1 || b < 1 || b >= h - 1 || !rgba[4 * (b * w + a) + 3])
           throw Error("外框触及无覆盖区，请增加重叠补拍")
+        if (strict)
+          for (let dy = -2; dy <= 2; dy++)
+            for (let dx = -2; dx <= 2; dx++)
+              if (
+                a + dx < 0 ||
+                b + dy < 0 ||
+                a + dx >= w ||
+                b + dy >= h ||
+                !rgba[4 * ((b + dy) * w + a + dx) + 3]
+              )
+                throw Error("候选线靠近透明边缘，请补拍后重新提取。")
       }
     }
-    result.auto = auto
-    result.segments = { outer: [], inner: [] }
+    return auto
+  }
+  function paperDrawing(
+    m: Raster,
+    approximate: boolean,
+    group: Photo[],
+    graph: Solution["transforms"],
+    valid: () => boolean,
+    fixed?: Parameters<typeof PlateMosaic.checkInk>[5],
+  ) {
+    const box = make("div"),
+      result = make("div")
+    const detect = button("从去靶底图提取 CAD", "paperDetect", () =>
+      task(async () => {
+        if (!valid()) return
+        releaseViews(result)
+        result.replaceChildren()
+        info("正在独立识别去靶底图…")
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        if (!valid()) return
+        const extracted = extractRaster(m, [], true),
+          controller = (analysis = new AbortController())
+        let supported: boolean[]
+        try {
+          supported = await PlateMosaic.checkInk(
+            group,
+            { transforms: graph },
+            extracted.inner,
+            m.mmPerPx,
+            controller.signal,
+            fixed,
+          )
+        } finally {
+          if (analysis === controller) analysis = null
+        }
+        if (!valid()) return
+        const auto = { ...extracted, inner: extracted.inner.filter((_, i) => supported[i]) },
+          drawing: Drawing = { auto, segments: { outer: [], inner: [] } }
+        const dxf = PlateDxf.build(drawing)
+        if (!dxf.entities) throw Error("没有有效的重提线段。")
+        const overlay = make("canvas")
+        overlay.width = m.canvas.width
+        overlay.height = m.canvas.height
+        overlay.id = "paperCadCanvas"
+        context(overlay).drawImage(m.canvas, 0, 0)
+        annotate({ ...m, canvas: overlay }, drawing)
+        result.append(
+          overlay,
+          make(
+            "p",
+            `独立副本：红色外框 ${auto.outer.length} 边，蓝色内线 ${auto.inner.length} 条。已排除 ${extracted.inner.length - auto.inner.length} 条原片证据不足的内线。不含手绘线，不修改原图。`,
+          ),
+        )
+        if (approximate) {
+          info("估算纸距仅供预览，请按实测纸距重新标定。", true)
+          return
+        }
+        const label = make("label"),
+          approve = make("input")
+        approve.type = "checkbox"
+        approve.id = "paperCadCheck"
+        label.append(approve, " 已检查轮廓、接缝与内线，没有将拼缝误认为板边")
+        const save = button("下载重提 DXF", "paperCadDxf", () => {
+          if (valid() && result.contains(overlay) && approve.checked)
+            download(new Blob([dxf.content]), fixed ? "固定机位-补拍重提副本.dxf" : "去标靶-重提副本.dxf")
+        })
+        save.disabled = true
+        approve.onchange = () => {
+          save.disabled = !approve.checked
+        }
+        result.append(label, save)
+        info("请核对重提图纸，尤其是接缝和原先被遮挡的位置。")
+      }),
+    )
+    box.append(detect, result)
+    return box
   }
   async function build(group: Photo[], plan: Plan) {
     const controller = (analysis = new AbortController())
@@ -675,7 +778,12 @@ export const PlateStudio = (function () {
       `${i + 1} · ${Math.hypot(a[0] - b[0], a[1] - b[1]).toFixed(1)} mm`,
     ])
   }
-  function pairView(m: Raster, title: string, choose: ((point: Point) => void) | null) {
+  function pairView(
+    m: Raster,
+    title: string,
+    choose: ((point: Point) => void) | null,
+    area?: (p: Point) => boolean,
+  ) {
     const figure = make("figure"),
       caption = make("figcaption", title),
       c = m.canvas
@@ -694,6 +802,7 @@ export const PlateStudio = (function () {
           return
         }
         let p: Point = [m.bounds.minX + x * m.mmPerPx, m.bounds.minY + y * m.mmPerPx]
+        if (area?.(p)) return
         let nearest = (12 * c.width) / rect.width
         for (const a of m.corners || []) {
           const [u, v] = project(m, a),
@@ -728,19 +837,43 @@ export const PlateStudio = (function () {
       },
     }
   }
-  async function view(row: Photo) {
-    const m: Raster = await PlateMosaic.render([row], identity(row), { maxSide: 1440 })
+  async function view(row: Photo, signal?: AbortSignal) {
+    const m: Raster = await PlateMosaic.render([row], identity(row), { maxSide: 1440, signal })
     m.corners = paths(row.snapshot, "outer").concat(paths(row.snapshot, "inner")).flat()
     annotate(m, row.snapshot, true)
     return m
   }
-  async function editor() {
+  async function editor(copyMode = false) {
     const rows = all(),
       current = rows.find((r) => r.index === review.activeIndex())
     if (!current) throw Error("请选择当前样板")
     const group = byGroup(rows).get(current.group) ?? [],
       ref = validate(group)
-    if (group.length < 2) throw Error("请先在左栏合并同一样板的照片，或在主图上点击追加补拍。")
+    if (group.length < 2) {
+      if (copyMode) throw Error("请先选中同一样板照片并建组。")
+      invalidate()
+      const original = wb.sourceFile,
+        version = epoch
+      panel.hidden = false
+      panel.inert = false
+      const append = button("追加同一样板的带靶照片", "precisionAppend", () => {
+        if (version === epoch && original === wb.sourceFile && !active && !review.busy())
+          el("wbAppendPhotoBtn").click()
+      })
+      panel.replaceChildren(
+        make("strong", "精确测量 · 还需一张带靶照片"),
+        make(
+          "p",
+          "保持标靶和样板不动，换个角度拍全样板。追加后自动归入当前组；已导入的照片请在批量复核中选中建组。",
+          "hint",
+        ),
+        append,
+        button("关闭", "fusionClose", invalidate),
+      )
+      info("已保留当前照片。追加带靶补拍后，再点精确测量。")
+      append.focus()
+      return
+    }
     invalidate()
     const token = epoch,
       plan = planFor(group)
@@ -766,7 +899,12 @@ export const PlateStudio = (function () {
     confirm.type = "checkbox"
     confirm.id = "fusionConfirm"
     const box = make("label")
-    box.append(confirm, " 已核对为同一实物；匹配点在板面，使用固定靶时标靶未移动")
+    box.append(
+      confirm,
+      copyMode
+        ? " 这些照片拍的是同一样板，已核对板面位置"
+        : " 已核对为同一实物；匹配点在板面，使用固定靶时标靶未移动",
+    )
     const reset = () => {
       plan.confirmed = false
 
@@ -795,9 +933,85 @@ export const PlateStudio = (function () {
       mode()
       changeAlignment()
     }
+    const regionBox = make("div", null, "fusion-bar"),
+      regionNote = make("p", "", "hint")
+    const areas = new Map<number, Point[]>()
+    let corner: { index: number; p: Point } | undefined
+    const region = document.createElement("input")
+    region.type = "checkbox"
+    region.id = "paperRegion"
+    const label = make("label")
+    label.append(region, " 框选板面纹理（仅去标靶预览）")
+    regionBox.append(label, regionNote)
+    regionNote.setAttribute("role", "status")
+    function refreshArea() {
+      regionNote.textContent = !region.checked
+        ? ""
+        : corner
+          ? `请在 #${corner.index + 1} 点对角位置。`
+          : `每张图点两个对角，框住相同的板面纹理，避开背景。已选 ${areas.size}/${group.length} 张。`
+      la.mark(region.checked ? [] : pair.map((v) => v[1]))
+      lb.mark(region.checked ? [] : pair.map((v) => v[0]).concat(pending ? [pending] : []))
+      if (!region.checked) return
+      for (const [r, v] of [
+        [ref, la],
+        [other, lb],
+      ] as const) {
+        const c = v.figure.querySelector("canvas")!,
+          ctx = context(c),
+          poly = areas.get(r.index)
+        ctx.strokeStyle = "#ffb000"
+        ctx.lineWidth = 5
+        if (corner?.index === r.index) {
+          const [x, y] = project(v, corner.p)
+          ctx.strokeRect(x - 7, y - 7, 14, 14)
+        } else if (poly) {
+          const [x, y] = project(v, poly[0]),
+            [u, w] = project(v, poly[2])
+          ctx.strokeRect(x, y, u - x, w - y)
+        }
+      }
+    }
+    function pickArea(r: Photo, p: Point) {
+      if (!region.checked) return false
+      if (corner && corner.index !== r.index) {
+        info("请先在同一张照片点完两个对角。", true)
+        return true
+      }
+      releaseViews(output)
+      output.replaceChildren()
+      if (!corner) {
+        corner = { index: r.index, p }
+        areas.delete(r.index)
+      } else {
+        const [x, y] = corner.p,
+          [u, v] = p
+        if (Math.min(Math.abs(u - x), Math.abs(v - y)) < 5) {
+          info("框选范围太窄，请选更大的纹理区域。", true)
+          return true
+        }
+        areas.set(r.index, [
+          [x, y],
+          [u, y],
+          [u, v],
+          [x, v],
+        ])
+        corner = undefined
+      }
+      refreshArea()
+      return true
+    }
+    region.onchange = () => {
+      corner = undefined
+      areas.clear()
+      pending = null
+      releaseViews(output)
+      output.replaceChildren()
+      update()
+    }
     function update() {
-      la.mark(pair.map((v) => v[1]))
-      lb.mark(pair.map((v) => v[0]).concat(pending ? [pending] : []))
+      refreshArea()
+      note.hidden = region.checked
       note.textContent =
         `#${other.index + 1} · ${pair.length} 对控制点 · ` +
         (pending
@@ -1015,6 +1229,7 @@ export const PlateStudio = (function () {
       return entry
     }
     async function switchSource() {
+      if (region.checked) corner = undefined
       const unlock = lockAnalysis()
       cancel.hidden = true
       fields.forEach((field) => (field.value = ""))
@@ -1030,17 +1245,7 @@ export const PlateStudio = (function () {
           releaseCanvas(right.canvas)
           return
         }
-        if (lb) releaseViews(lb.figure)
-        other = selected
-        otherEdge.replaceChildren(...labelEdges(other).map(([k, v]) => new Option(v, String(k))))
-        pair = plan.anchors[other.index] ??= []
-        lb = pairView(right, `补拍 #${other.index + 1} · ${other.file.name}`, (p) => {
-          pending = p
-          reset()
-          update()
-        })
-        boards.replaceChildren(la.figure, lb.figure)
-        update()
+        installRight(selected, right)
       } catch (e) {
         if (token !== epoch) return
         if (other) {
@@ -1096,6 +1301,8 @@ export const PlateStudio = (function () {
       }),
     )
     async function solve() {
+      if (copyMode && !autoMode.checked && group.some((r) => r !== ref && !plan.anchors[r.index]?.length))
+        throw Error("固定靶精测须核对标靶未移动，请从「精确测量」入口操作。")
       if (!confirm.checked) throw Error("请先核对照片属于同一实物及标靶位置。")
       if (pending) throw Error("请完成或撤销未配对的控制点。")
       reset()
@@ -1151,6 +1358,448 @@ export const PlateStudio = (function () {
         unlock()
       }
     }
+    const help = make("details")
+    const clean = button("去标靶预览", "paperPreview", () =>
+      task(async () => {
+        if (!confirm.checked || pending) throw Error("请先核对同一样板，并完成未配对的控制点。")
+        if (group.some((r) => !r.sheets?.length)) throw Error("请先确认每张照片的标靶范围。")
+        if (region.checked && (corner || areas.size !== group.length))
+          throw Error("请先为每张照片框选纹理，或取消框选。")
+        if (region.checked && group.some((r) => plan.anchors[r.index]?.length))
+          throw Error("已有人工控制点，请取消框选或先清空点对。")
+        const control = (analysis = new AbortController()),
+          unlock = lockAnalysis()
+        releaseViews(output)
+        output.replaceChildren()
+        try {
+          info("正在按样板纹理和控制点匹配，不假定标靶固定…")
+          const inside = (p: Point, photo: Photo) =>
+            photo.sheets.some((poly) => {
+              if (poly.length !== 4) return true
+              const signs = poly.map(([x, y], i) => {
+                const [u, v] = poly[(i + 1) % 4]
+                return (u - x) * (p[1] - y) - (v - y) * (p[0] - x)
+              })
+              return signs.every((x) => x >= -1e-6) || signs.every((x) => x <= 1e-6)
+            })
+          const inFrame = ([x, y]: Point, row: Photo) => {
+            const [u, v, z] = row.H.map(([a, b, c]) => a * x + b * y + c)
+            return z > 1e-9 && u >= 0 && v >= 0 && u / z < row.imgW && v / z < row.imgH
+          }
+          // 沿最长近似基线检查跨向分布，不能以三个几乎共线的控制点代替整片核验。
+          const spread = (points: Point[]) => {
+            const [x, y] = points[0]
+            const [u, v] = points.reduce((best, p) =>
+              Math.hypot(p[0] - x, p[1] - y) > Math.hypot(best[0] - x, best[1] - y) ? p : best,
+            )
+            const d = Math.hypot(u - x, v - y)
+            return (
+              d > 0 &&
+              points.some(
+                ([a, b]) =>
+                  Math.abs((u - x) * (b - y) - (v - y) * (a - x)) >
+                  d * Math.max(0.02 * d, PlatePrecision.target),
+              )
+            )
+          }
+          const others = group.filter((r) => r !== ref)
+          for (const r of others) {
+            const matches = plan.anchors[r.index] ?? []
+            if (matches.length && matches.length < 3)
+              throw Error(`补拍 #${r.index + 1} 还需 ${3 - matches.length} 对控制点，请在样板不同位置选点。`)
+            if (matches.some(([a, b]) => !inFrame(a, r) || !inFrame(b, ref)))
+              throw Error(`补拍 #${r.index + 1} 的点超出照片，请重新点选。`)
+            if (matches.some(([a, b]) => inside(a, r) || inside(b, ref)))
+              throw Error(`补拍 #${r.index + 1} 的控制点落在靶纸上，请改选样板上的同名点。`)
+            if (matches.length && (!spread(matches.map((m) => m[0])) || !spread(matches.map((m) => m[1]))))
+              throw Error(`补拍 #${r.index + 1} 的点过于集中或接近直线，请换一个离直线更远的点。`)
+          }
+          const manual = others.every((r) => (plan.anchors[r.index]?.length ?? 0) >= 3)
+          const graph = manual
+            ? PlateAlign.solve(group, [], plan.anchors, PlatePrecision.target)
+            : (
+                await PlateAlign.analyze(
+                  region.checked
+                    ? group.map((r) => ({
+                        ...r,
+                        snapshot: {
+                          ...r.snapshot,
+                          segments: {
+                            ...r.snapshot.segments,
+                            outer: [{ points: areas.get(r.index)!, closed: true }],
+                          },
+                        },
+                      }))
+                    : group,
+                  {
+                    anchors: plan.anchors,
+                    signal: control.signal,
+                    tolerance: PlatePrecision.target,
+                    paperPreview: true,
+                  },
+                )
+              ).graph
+          if (!graph) throw Error("缺少可靠配准，请增加样板重叠或补充控制点。")
+          const result = await PlateMosaic.render(group, graph, {
+            retainPaperMask: true,
+            maxSide: 1600,
+            signal: control.signal,
+            maskSheets: true,
+          })
+          if (control.signal.aborted || epoch !== token) {
+            releaseCanvas(result.canvas)
+            return
+          }
+          const c = result.paperCoverage!
+          const message = !c.pixels
+            ? "未定位到有效靶纸区域，请核对原片。"
+            : c.missing
+              ? `靶纸区仍缺 ${c.missing} 像素（约 ${(c.missingMm2 / 100).toFixed(1)} cm²）。请移开标靶，补拍标记区域。`
+              : `靶纸区已由其他照片覆盖，请检查接缝和残影。`
+          result.canvas.id = "paperPreviewCanvas"
+          result.canvas.style.background = "repeating-conic-gradient(#bbb 0 25%,#eee 0 50%) 0 / 20px 20px"
+          const summary = make("p", message)
+          summary.id = "paperCoverage"
+          summary.dataset.missing = String(c.missing)
+          summary.dataset.filled = String(c.filled)
+          summary.dataset.method = manual ? "manual" : region.checked ? "region" : "graph"
+          if (region.checked) summary.textContent = "已使用框选区域内的纹理配准。" + message
+          if (manual) summary.textContent = "已使用人工控制点。" + message
+          if (graph.warnings.length) summary.textContent += " 配准有风险，请核对下方提示。"
+          output.append(
+            make("h3", "去标靶预览 · 不改图纸"),
+            summary,
+            result.canvas,
+            make(
+              "p",
+              `其他照片补齐 ${c.filled}/${c.pixels} 个靶纸区像素，含保护边，不代表整板覆盖。请按实际尺寸复核。`,
+              "hint",
+            ),
+          )
+          if (c.missing && result.paperMask) {
+            const { canvas, paperMask } = result,
+              { width, height } = canvas
+            const overlay = make("canvas")
+            overlay.width = width
+            overlay.height = height
+            overlay.id = "paperGapMap"
+            overlay.style.background = canvas.style.background
+            const ctx = context(overlay),
+              image = context(canvas).getImageData(0, 0, width, height),
+              bins = new Uint32Array(9)
+            for (let n = 0; n < paperMask.length; n++) {
+              const k = 4 * n
+              if (!paperMask[n] || image.data[k + 3]) continue
+              const x = n % width,
+                y = Math.floor(n / width)
+              bins[Math.floor((y * 3) / height) * 3 + Math.floor((x * 3) / width)]++
+              image.data[k] = 255
+              image.data[k + 1] = (x + y) % 16 < 8 ? 70 : 180
+              image.data[k + 2] = 20
+              image.data[k + 3] = 255
+            }
+            ctx.putImageData(image, 0, 0)
+            const pos = ["左上", "上方", "右上", "左侧", "中间", "右侧", "左下", "下方", "右下"][
+              bins.indexOf(Math.max(...bins))
+            ]
+            const hint = `优先补拍画面${pos}的橙色条纹区。移开挡住该处的靶纸，保留与原图重叠的板面纹理。不要用只露出一部分的图案中心量尺寸。`
+            overlay.setAttribute("aria-label", hint)
+            const tip = make("p", hint, "hint")
+            tip.id = "paperGapHint"
+            const toggle = button("隐藏补拍标记", "paperGapToggle", () => {
+              const show = overlay.hidden
+              overlay.hidden = !show
+              canvas.hidden = show
+              toggle.textContent = show ? "隐藏补拍标记" : "显示补拍标记"
+              toggle.setAttribute("aria-pressed", String(show))
+            })
+            toggle.setAttribute("aria-pressed", "true")
+            toggle.setAttribute("aria-controls", overlay.id)
+            canvas.hidden = true
+            canvas.before(tip, toggle, overlay)
+          }
+          const connections = graph.seams.map((s) => ({
+            from: s.source + 1,
+            to: s.other + 1,
+            method: s.method,
+            count: s.count,
+            maxMm: s.maxMm,
+            rmsMm: s.rmsMm,
+          }))
+          const relay = group
+            .filter(
+              (r) =>
+                r !== ref &&
+                !graph.seams.some(
+                  (s) =>
+                    (s.source === ref.index && s.other === r.index) ||
+                    (s.source === r.index && s.other === ref.index),
+                ),
+            )
+            .map((r) => r.index + 1)
+          const evidence = make("details")
+          evidence.id = "paperLinks"
+          evidence.append(make("summary", `查看照片连接（${connections.length} 条）`))
+          for (const s of graph.seams) evidence.append(make("p", seamText(s), "hint"))
+          output.append(evidence)
+          if (relay.length) summary.textContent += ` 照片 #${relay.join("、#")} 经其他照片接力，请复核接缝。`
+          const { canvas, bounds, mmPerPx } = result
+          const { width, height } = canvas
+          const approximate = group.some((r) => r.res.printScale?.approximate)
+          const warnings = [...graph.warnings]
+          if (approximate) warnings.push("纸距为估算值，请实测后重新标定，不能作为加工依据。")
+          const advisory = !!c.missing || !c.pixels || warnings.length > 0
+          const base = `样板-${ref.group}-去标靶${c.missing ? "-有缺口" : ""}${advisory ? "-待复核" : ""}`
+          const scale = {
+            version: 1,
+            image: base + ".png",
+            width,
+            height,
+            mmPerPx,
+            bounds,
+            referencePhoto: ref.index + 1,
+            coordinateSystem:
+              "主图毫米坐标，X 向右、Y 向下。像素列行从 0 起，中心为 minX+(列+0.5)×mmPerPx、minY+(行+0.5)×mmPerPx。",
+            method: summary.dataset.method,
+            approximate,
+            paperCoverage: c,
+            coverageNote: "仅统计估算靶纸遮罩并集（含保护边）；透明为无来源像素，不代表整板覆盖。",
+            warnings,
+            maxRegistrationMm: graph.maxMm,
+            connections,
+            relay,
+            notice: message,
+          }
+          const exportClean = (zip: boolean) =>
+            task(async () => {
+              const current = () =>
+                token === epoch &&
+                output.contains(canvas) &&
+                canvas.isConnected &&
+                confirm.checked &&
+                canvas.width === width &&
+                canvas.height === height
+              if (!current()) return
+              const image = await png(canvas)
+              if (!current()) return
+              const blob = zip
+                ? await PlateProject.zip([
+                    { name: scale.image, data: image },
+                    { name: "scale.json", data: JSON.stringify(scale, null, 2) },
+                  ])
+                : image
+              if (current()) download(blob, base + (zip ? ".zip" : ".png"))
+            })
+          for (const warning of warnings) output.append(make("p", warning, "hint"))
+          if (c.pixels)
+            output.append(
+              make(
+                "p",
+                `${width} × ${height} 像素 · ${mmPerPx.toFixed(5)} 毫米/像素。全图透明 ${c.transparent} 像素（含画幅边缘），不含 CAD 线条。`,
+                "hint",
+              ),
+              button(c.missing ? "下载去标靶 PNG（有缺口）" : "下载去标靶 PNG", "paperPng", () =>
+                exportClean(false),
+              ),
+              button("含比例说明 ZIP", "paperZip", () => exportClean(true)),
+            )
+          if (c.pixels && !c.missing)
+            output.append(
+              paperDrawing(
+                result,
+                approximate,
+                group,
+                graph.transforms,
+                () => token === epoch && confirm.checked && output.contains(canvas) && canvas.isConnected,
+              ),
+            )
+          else output.append(make("p", "请补齐靶纸缺口后再提取 CAD，避免将透明边界识别为板边。", "hint"))
+          const hdGrid = PlateMosaic.outputGrid(group, graph, { maxSide: 4096 })
+          const hd = button(`从原片导出高清 ZIP · ${hdGrid.width} × ${hdGrid.height}`, "paperHdZip", () =>
+            task(async () => {
+              const current = () =>
+                token === epoch &&
+                output.contains(canvas) &&
+                canvas.isConnected &&
+                confirm.checked &&
+                canvas.width === width &&
+                canvas.height === height
+              if (!current()) return
+              const controller = (analysis = new AbortController()),
+                unlock = lockAnalysis(),
+                { signal } = controller
+              let high: HTMLCanvasElement | undefined
+              cancel.textContent = "取消高清导出"
+              try {
+                info("正在从原片重新生成去标靶底图…")
+                const full = await PlateMosaic.render(group, graph, {
+                  maxSide: 4096,
+                  maskSheets: true,
+                  signal,
+                })
+                high = full.canvas
+                signal.throwIfAborted()
+                if (!current()) return
+                const cover = full.paperCoverage!
+                if (!cover.pixels) throw Error("高清图中未定位到靶纸，请核对原片。")
+                const name = `样板-${ref.group}-去标靶-高清${cover.missing ? "-有缺口" : ""}${cover.missing || warnings.length ? "-待复核" : ""}`
+                const meta = {
+                  ...scale,
+                  image: name + ".png",
+                  width: high.width,
+                  height: high.height,
+                  mmPerPx: full.mmPerPx,
+                  bounds: full.bounds,
+                  paperCoverage: cover,
+                  sourceRender: true,
+                  notice: cover.missing
+                    ? `靶纸区缺 ${cover.missing} 像素，请补拍透明区域。`
+                    : "请核对接缝和实际尺寸。",
+                }
+                const image = await png(high)
+                releaseCanvas(high)
+                high = undefined
+                signal.throwIfAborted()
+                if (!current()) return
+                const blob = await PlateProject.zip([
+                  { name: meta.image, data: image },
+                  { name: "scale.json", data: JSON.stringify(meta, null, 2) },
+                ])
+                signal.throwIfAborted()
+                if (!current()) return
+                download(blob, name + ".zip")
+                info(
+                  `已生成 ${meta.width} × ${meta.height}，${meta.mmPerPx.toFixed(5)} 毫米/像素。${meta.notice}`,
+                  !!cover.missing || !!warnings.length,
+                )
+              } catch (e) {
+                if (token !== epoch) return
+                if (signal.aborted) info("已取消高清导出，原预览保留。", true)
+                else throw e
+              } finally {
+                if (high) releaseCanvas(high)
+                if (analysis === controller) analysis = null
+                cancel.textContent = "停止分析"
+                unlock()
+              }
+            }),
+          )
+          if (c.pixels && hdGrid.mmPerPx < mmPerPx) output.append(hd)
+          const tiles = PlateMosaic.tileGrid(group, graph)
+          if (c.pixels && tiles.mmPerPx < hdGrid.mmPerPx) {
+            const tileBtn = button(
+              `分块高清 ZIP · ${tiles.width} × ${tiles.height}（${tiles.count} 块）`,
+              "paperTileZip",
+              () =>
+                task(async () => {
+                  const controller = (analysis = new AbortController()),
+                    { signal } = controller,
+                    unlock = lockAnalysis()
+                  const ensure = () => {
+                    signal.throwIfAborted()
+                    if (
+                      token !== epoch ||
+                      !confirm.checked ||
+                      !output.contains(canvas) ||
+                      !canvas.isConnected
+                    )
+                      throw new DOMException("预览已变化", "AbortError")
+                  }
+                  const entries: { name: string; data: Blob | string }[] = [],
+                    parts: {
+                      image: string
+                      x: number
+                      y: number
+                      width: number
+                      height: number
+                      minX: number
+                      minY: number
+                    }[] = []
+                  cancel.textContent = "取消分块导出"
+                  try {
+                    ensure()
+                    info(`正在生成图块 1/${tiles.count}…`)
+                    const full = await PlateMosaic.renderTiles(
+                      group,
+                      graph,
+                      { signal, maskSheets: true },
+                      async ({ x, y, canvas: tile }) => {
+                        ensure()
+                        const image = `tiles/r${String(y / tiles.size + 1).padStart(3, "0")}-c${String(x / tiles.size + 1).padStart(3, "0")}.png`
+                        const data = await png(tile)
+                        ensure()
+                        parts.push({
+                          image,
+                          x,
+                          y,
+                          width: tile.width,
+                          height: tile.height,
+                          minX: tiles.bounds.minX + x * tiles.mmPerPx,
+                          minY: tiles.bounds.minY + y * tiles.mmPerPx,
+                        })
+                        entries.push({ name: image, data })
+                        info(`已生成图块 ${parts.length}/${tiles.count}`)
+                      },
+                    )
+                    ensure()
+                    const cover = full.paperCoverage!
+                    if (!cover.pixels || parts.length !== tiles.count)
+                      throw Error("靶纸区或图块不完整，请重新核对。")
+                    const meta = {
+                      ...scale,
+                      image: undefined,
+                      version: 2,
+                      ...full.grid,
+                      paperCoverage: cover,
+                      sourceRender: true,
+                      tileSize: tiles.size,
+                      tiles: parts,
+                      placement:
+                        "按 x、y 像素偏移原尺寸放置，不缩放、不重叠。minX、minY 为该块左上边界毫米坐标。",
+                      notice: cover.missing
+                        ? `仍缺 ${cover.missing} 个靶纸区像素，请补拍。`
+                        : "请核对接缝与实测尺寸。",
+                    }
+                    entries.push({ name: "scale.json", data: JSON.stringify(meta, null, 2) })
+                    info("正在打包去标靶图块…")
+                    const blob = await PlateProject.zip(entries)
+                    ensure()
+                    download(
+                      blob,
+                      `样板-${ref.group}-去标靶-分块${cover.missing ? "-有缺口" : ""}${cover.missing || warnings.length ? "-待复核" : ""}.zip`,
+                    )
+                    info(
+                      `已生成 ${parts.length} 块，${tiles.mmPerPx.toFixed(5)} 毫米/像素。${meta.notice}`,
+                      !!cover.missing || !!warnings.length,
+                    )
+                  } catch (e) {
+                    if (token !== epoch) return
+                    if (signal.aborted) info("已取消分块导出，原预览保留。", true)
+                    else throw e
+                  } finally {
+                    entries.length = 0
+                    if (analysis === controller) analysis = null
+                    cancel.textContent = "停止分析"
+                    unlock()
+                  }
+                }),
+            )
+            output.append(tileBtn)
+          }
+          info(message, advisory)
+        } catch (e) {
+          if (token !== epoch) return
+          if (control.signal.aborted) info("已取消去标靶预览。", true)
+          else {
+            if (copyMode) help.open = true
+            throw e
+          }
+        } finally {
+          if (analysis === control) analysis = null
+          unlock()
+        }
+      }),
+    )
     const go = button("联合优化并拼接", "fusionRun", () => task(solve))
     panel.hidden = false
     panel.inert = false
@@ -1158,47 +1807,462 @@ export const PlateStudio = (function () {
     evidence.id = "fusionEvidence"
     evidence.setAttribute("role", "status")
     for (const note of reviewEvidence(group, PlatePrecision.target)) evidence.append(make("p", note, "hint"))
-    panel.replaceChildren(
-      header,
-      evidence,
-      partsLabel,
-      alignment,
-      diagnostics,
-      boards,
-      note,
-      addNumeric(),
-      controls,
-      replaced,
-      ideas,
-      box,
-      go,
-      output,
-    )
+    const numeric = addNumeric(),
+      advanced = make("details")
+    if (copyMode) {
+      help.id = "copyAssist"
+      help.append(
+        make("summary", "匹配不准？框选纹理或手动补点"),
+        make("p", "先试框选共同纹理；若仍失败，取消框选，再选三对分散的板面细节。", "hint"),
+        source,
+        regionBox,
+        boards,
+        note,
+        numeric,
+      )
+      const undoRow = make("div", null, "fusion-bar")
+      undoRow.append(controls.children[0], controls.children[1])
+      help.append(undoRow)
+      advanced.id = "copyAdvanced"
+      advanced.append(
+        make("summary", "精测工具 · 边缘分析、替边和图纸融合"),
+        partsLabel,
+        alignment,
+        diagnostics,
+        controls,
+        replaced,
+        ideas,
+        go,
+      )
+      const actions = make("div", null, "fusion-bar")
+      actions.id = "copyActions"
+      actions.append(box, clean, cancel)
+      help.open = Object.values(plan.anchors).some((points) => points.length > 0)
+      panel.replaceChildren(header, evidence, actions, help, advanced, output)
+    } else
+      panel.replaceChildren(
+        header,
+        evidence,
+        partsLabel,
+        alignment,
+        diagnostics,
+        regionBox,
+        boards,
+        note,
+        numeric,
+        controls,
+        replaced,
+        ideas,
+        box,
+        go,
+        clean,
+        output,
+      )
     mode()
-    panel.inert = true
-    info("正在准备两张摊平预览…")
-    try {
-      const left = await view(ref)
-      if (token !== epoch) {
-        releaseCanvas(left.canvas)
-        return
+    function installRight(selected: Photo, right: Raster) {
+      if (lb) releaseViews(lb.figure)
+      other = selected
+      otherEdge.replaceChildren(...labelEdges(other).map(([k, v]) => new Option(v, String(k))))
+      pair = plan.anchors[other.index] ??= []
+      lb = pairView(
+        right,
+        `补拍 #${other.index + 1} · ${other.file.name}`,
+        (p) => {
+          pending = p
+          reset()
+          update()
+        },
+        (p) => pickArea(other, p),
+      )
+      boards.replaceChildren(la.figure, lb.figure)
+      update()
+    }
+    let prepared = false,
+      loading = false
+    const needed = () => !copyMode || help.open || advanced.open
+    const support = make("div")
+    const retry = button("重试加载双图", "retryPair", () => {
+      if (token !== epoch || active || review.busy()) return
+      if (copyMode && !needed()) help.open = true
+      void task(prepare)
+    })
+    let recovering = false
+    retry.hidden = true
+    header.append(retry)
+    async function prepare() {
+      if (prepared || loading || token !== epoch || !needed()) return
+      loading = true
+      retry.hidden = true
+      const controller = (analysis = new AbortController()),
+        unlock = lockAnalysis()
+      const close = el("fusionClose") as HTMLButtonElement
+      close.disabled = false
+      boards.textContent = "正在准备两张摊平预览…"
+      let left: Raster | undefined, right: Raster | undefined
+      try {
+        const selected = group.find((r) => r.index === Number(source.value))
+        if (!selected) throw Error("找不到补拍照片")
+        left = await view(ref, controller.signal)
+        if (token !== epoch || !needed()) return
+        right = await view(selected, controller.signal)
+        if (token !== epoch || !needed()) return
+        controller.signal.throwIfAborted()
+        la = pairView(
+          left,
+          `主图 #${ref.index + 1} · ${ref.file.name}`,
+          (p) => {
+            if (!pending) {
+              info("先在右侧补拍图选点。", true)
+              return
+            }
+            pair.push([pending, p])
+            pending = null
+            changeAlignment()
+            update()
+          },
+          (p) => pickArea(ref, p),
+        )
+
+        installRight(selected, right)
+        prepared = true
+        if (recovering) info((copyMode ? "高清复制" : "精确测量") + "：双图已重新加载，可以继续操作。")
+        left = right = undefined
+        support.inert = false
+        controls.inert = false
+      } catch (e) {
+        if (token !== epoch) return
+        if (controller.signal.aborted && controller.signal.reason === "collapsed") return
+        if (copyMode) help.open = advanced.open = false
+        recovering = true
+        retry.hidden = false
+        info(
+          controller.signal.aborted
+            ? "已取消辅助预览。"
+            : `双图加载失败：${errorText(e)}。可重试加载，不必重新导入照片。`,
+          true,
+        )
+      } finally {
+        if (left) releaseCanvas(left.canvas)
+        if (right) releaseCanvas(right.canvas)
+        if (!prepared) boards.replaceChildren()
+        if (analysis === controller) analysis = null
+        unlock()
+        loading = false
       }
-      la = pairView(left, `主图 #${ref.index + 1} · ${ref.file.name}`, (p) => {
-        if (!pending) {
-          info("先在右侧补拍图选点。", true)
+    }
+    if (copyMode) {
+      support.append(...Array.from(help.children).slice(1))
+      help.append(support)
+      support.inert = controls.inert = true
+      const toggle = () => {
+        if (token !== epoch || prepared) return
+        if (!needed()) {
+          if (loading) analysis?.abort("collapsed")
           return
         }
-        pair.push([pending, p])
-        pending = null
-        changeAlignment()
-        update()
+        if (!loading && !active && !review.busy()) void task(prepare)
+      }
+      help.ontoggle = advanced.ontoggle = toggle
+      panel.addEventListener("plate-idle", toggle, { signal: panelEvents.signal })
+    }
+    if (needed()) await prepare()
+    if (token !== epoch || !retry.hidden) return
+    info(
+      copyMode
+        ? "高清复制：确认是同一样板后点「去标靶预览」。标靶移动过也可以，先试自动匹配。"
+        : "精确测量：固定靶未移动时，核对同一样板后点「联合优化并拼接」。原始编辑不会被覆盖。",
+    )
+    if (copyMode) {
+      clean.scrollIntoView({ block: "center" })
+      confirm.focus({ preventScroll: true })
+    }
+  }
+  function bareEditor(verify: StudioOptions["verifyBare"]) {
+    const ref = all().find((r) => r.file === wb.sourceFile)
+    if (!ref?.H || !ref.snapshot || !ref.sheets?.length || !ref.res.ok)
+      throw Error("请先打开有标靶、已定标的主图。")
+    invalidate()
+    const token = epoch,
+      file = ref.file,
+      valid = () => epoch === token && file === wb.sourceFile
+    const picker = make("input")
+    picker.type = "file"
+    picker.accept = "image/jpeg,image/png,image/webp"
+    picker.id = "bareInput"
+    picker.setAttribute("aria-label", "选择已移除标靶的照片")
+    const out = make("div"),
+      stop = button("取消补拍处理", "bareStop", () => analysis?.abort())
+    stop.hidden = true
+    panel.hidden = false
+    panel.inert = false
+    panel.replaceChildren(
+      make("h3", "固定机位无靶补拍 · 实验"),
+      make(
+        "p",
+        "固定手机和样板，只移走所有标靶，使用相同镜头和分辨率补拍。补图只填靶纸缺口，不改变测量、CAD 或项目。",
+      ),
+      picker,
+      stop,
+      button("关闭", "bareClose", invalidate),
+      out,
+    )
+    picker.onchange = () => {
+      const donor = picker.files?.[0]
+      picker.value = ""
+      if (!donor || !valid()) return
+      task(async () => {
+        releaseViews(out)
+        out.replaceChildren()
+        const controller = (analysis = new AbortController()),
+          { signal } = controller
+        picker.disabled = true
+        stop.hidden = false
+        const raster = async (source: File, maskSheets = false, maxSide = 1600, job = signal) =>
+          PlateMosaic.render(
+            [{ ...ref, file: source, primary: true, excluded: false }],
+            {},
+            { signal: job, maxSide, maskSheets, retainPaperMask: maskSheets },
+          )
+        const describe = async (source: File) => {
+          const m = await raster(source)
+          try {
+            return await describeAsync(
+              m,
+              {
+                index: ref.index,
+                sheets: ref.sheets,
+                snapshot: {
+                  auto: { outer: ref.snapshot.auto.outer },
+                  segments: { outer: ref.snapshot.segments.outer },
+                },
+              },
+              signal,
+            )
+          } finally {
+            releaseCanvas(m.canvas)
+          }
+        }
+        const compose = async (maxSide: number, job: AbortSignal) => {
+          const base = await raster(file, true, maxSide, job)
+          let keep = false
+          try {
+            const fill = await raster(donor, false, maxSide, job)
+            try {
+              const { width, height } = base.canvas,
+                ctx = context(base.canvas),
+                orig = ctx.getImageData(0, 0, width, height),
+                other = context(fill.canvas).getImageData(0, 0, width, height),
+                mask = base.paperMask!
+              // 沿纸边向外取可见样本，按局部分区检查，避免大面积静止背景稀释局部变动。
+              const radius = Math.max(5, Math.min(48, Math.ceil(8 / base.mmPerPx))),
+                bins = new Map<number, [number, number]>()
+              let filled = 0,
+                visible = 0
+              for (let y = 0; y < height; y++)
+                for (let x = 0; x < width; x++) {
+                  const j = y * width + x,
+                    i = j * 4
+                  if (mask[j]) {
+                    if (!orig.data[i + 3] && other.data[i + 3]) {
+                      orig.data.set(other.data.subarray(i, i + 4), i)
+                      filled++
+                    }
+                    continue
+                  }
+                  if (!orig.data[i + 3] || !other.data[i + 3]) continue
+                  if (!(
+                    (x >= radius && mask[j - radius]) ||
+                    (x + radius < width && mask[j + radius]) ||
+                    (y >= radius && mask[j - radius * width]) ||
+                    (y + radius < height && mask[j + radius * width])
+                  ))
+                    continue
+                  const key = Math.floor(y / (radius * 3)) * width + Math.floor(x / (radius * 3))
+                  let bin = bins.get(key)
+                  if (!bin) {
+                    bin = [0, 0]
+                    bins.set(key, bin)
+                  }
+                  bin[0]++
+                  visible++
+                  if (
+                    Math.abs(orig.data[i] - other.data[i]) +
+                      Math.abs(orig.data[i + 1] - other.data[i + 1]) +
+                      Math.abs(orig.data[i + 2] - other.data[i + 2]) >
+                    144
+                  )
+                    bin[1]++
+                }
+              if (!filled || filled !== base.paperCoverage?.missing)
+                throw Error("补图未完整覆盖靶纸区域，请核对原片。")
+              if (visible < 64 || [...bins.values()].some(([n, k]) => n >= 64 && k > n * 0.35))
+                throw Error("靶纸周围可见内容不足或局部变化明显，请保持样板和光线稳定后重拍。")
+              job.throwIfAborted()
+              ctx.putImageData(orig, 0, 0)
+              keep = true
+              return {
+                canvas: base.canvas,
+                bounds: base.bounds,
+                mmPerPx: base.mmPerPx,
+                filled,
+                visible,
+                mask,
+              }
+            } finally {
+              releaseCanvas(fill.canvas)
+            }
+          } finally {
+            if (!keep) releaseCanvas(base.canvas)
+          }
+        }
+        let preview: HTMLCanvasElement | undefined
+        try {
+          info("正在检查残留标靶和板面位置…")
+          await verify(donor, ref.imgW, ref.imgH)
+          signal.throwIfAborted()
+          if (!valid()) return
+          const a = await describe(file)
+          if (!a.maskedBoard) throw Error("主图缺少闭合外框，请先核对并画出样板外框。")
+          const b = await describe(donor),
+            match = await matchAsync(a, b, Math.min(1, PlatePrecision.target), signal)
+          if (!match.ok) throw Error(`板面纹理无法核对：${match.reason}。请保持机位不变，增加可辨识纹理。`)
+          if (
+            match.pairs.length < 12 ||
+            match.pairs.some(
+              ([p, q]) =>
+                Math.hypot(p[0] - q[0], p[1] - q[1]) > Math.min(PlatePrecision.target, 1.5 * a.mmPerPx),
+            )
+          )
+            throw Error("固定机位核验未通过，样板或镜头可能移动，请重新补拍。")
+          const xs = match.pairs.map(([p]) => p[0]),
+            ys = match.pairs.map(([p]) => p[1])
+          if ([xs, ys].some((v) => Math.max(...v) - Math.min(...v) < 64 * a.mmPerPx))
+            throw Error("板面匹配集中在局部，请增加分散的可辨识纹理。")
+          const base = await compose(1600, signal),
+            { filled } = base
+          preview = base.canvas
+          signal.throwIfAborted()
+          if (!valid()) return
+          const ready = preview
+          ready.id = "bareCanvas"
+          const current = () => valid() && out.contains(ready) && ready.isConnected
+          out.append(
+            ready,
+            make(
+              "p",
+              `固定机位核对 ${match.pairs.length} 对，补齐 ${filled} 像素。请检查残影；仅用主图尺度，不作计量验收。`,
+            ),
+            button("下载补拍预览 PNG", "barePng", () =>
+              task(async () => {
+                const image = await png(ready)
+                if (current()) download(image, "固定机位-去靶预览.png")
+              }),
+            ),
+          )
+          // 补图不进入项目列表。两个证据视角共享主图投影，按实际合成遮罩决定取样来源。
+          const evidence = [
+            { ...ref, index: 0, primary: true, excluded: false },
+            { ...ref, index: 1, primary: false, excluded: false, file: donor, sheets: [] },
+          ]
+          out.append(
+            paperDrawing(
+              base,
+              !!ref.res.printScale?.approximate,
+              evidence,
+              { 1: { cos: 1, sin: 0, tx: 0, ty: 0 } },
+              current,
+              {
+                donor: 1,
+                mask: base.mask,
+                grid: {
+                  bounds: base.bounds,
+                  mmPerPx: base.mmPerPx,
+                  width: ready.width,
+                  height: ready.height,
+                },
+              },
+            ),
+          )
+          const grid = PlateMosaic.outputGrid(
+            [{ ...ref, primary: true, excluded: false }],
+            {},
+            { maxSide: 4096 },
+          )
+          if (grid.mmPerPx < base.mmPerPx)
+            out.append(
+              button(`补拍高清 ZIP · ${grid.width} × ${grid.height}`, "bareHd", () =>
+                task(async () => {
+                  if (!current()) return
+                  const hd = (analysis = new AbortController())
+                  let high: HTMLCanvasElement | undefined
+                  picker.disabled = true
+                  stop.hidden = false
+                  stop.textContent = "取消高清导出"
+                  try {
+                    info("正在从两张原片重算补拍高清底图…")
+                    const full = await compose(4096, hd.signal)
+                    high = full.canvas
+                    hd.signal.throwIfAborted()
+                    if (!current()) return
+                    const meta = {
+                      version: 1,
+                      method: "fixed-camera",
+                      sourceRender: true,
+                      image: "bare.png",
+                      width: high.width,
+                      height: high.height,
+                      bounds: full.bounds,
+                      mmPerPx: full.mmPerPx,
+                      filled: full.filled,
+                      checkedBorderPixels: full.visible,
+                      matchedPairs: match.pairs.length,
+                      approximate: !!ref.res.printScale?.approximate,
+                      notice:
+                        "仅沿用带靶主图的毫米坐标，左上边界为 minX/minY，X 向右、Y 向下。请检查纸边残影和实物尺寸。",
+                    }
+                    const image = await png(high)
+                    releaseCanvas(high)
+                    high = undefined
+                    hd.signal.throwIfAborted()
+                    if (!current()) return
+                    const blob = await PlateProject.zip([
+                      { name: meta.image, data: image },
+                      { name: "scale.json", data: JSON.stringify(meta, null, 2) },
+                    ])
+                    hd.signal.throwIfAborted()
+                    if (current()) {
+                      download(blob, "固定机位-补拍高清.zip")
+                      info(
+                        `已生成 ${meta.width} × ${meta.height}，${meta.mmPerPx.toFixed(5)} 毫米/像素，请检查接缝。`,
+                      )
+                    }
+                  } catch (e) {
+                    if (!current()) return
+                    if (hd.signal.aborted) info("已取消高清导出，保留补拍预览。", true)
+                    else throw e
+                  } finally {
+                    if (high) releaseCanvas(high)
+                    if (analysis === hd) analysis = null
+                    picker.disabled = false
+                    stop.hidden = true
+                    stop.textContent = "取消补拍处理"
+                  }
+                }),
+              ),
+            )
+          preview = undefined
+          info("已补齐靶纸区，请检查接缝。")
+        } catch (e) {
+          if (!valid()) return
+          if (signal.aborted) info("已取消补拍处理。", true)
+          else throw e
+        } finally {
+          if (preview) releaseCanvas(preview)
+          if (analysis === controller) analysis = null
+          stop.hidden = true
+          picker.disabled = false
+        }
       })
-      boards.append(la.figure)
-      await switchSource()
-      if (token !== epoch) return
-      info("核对边号和同名点后点击联合优化。原始编辑不会被覆盖。")
-    } finally {
-      panel.inert = false
     }
   }
   function init(args: StudioOptions) {
@@ -1246,6 +2310,8 @@ export const PlateStudio = (function () {
     el("projectSave").onclick = () => task(save)
     el("projectSave").title = "包含原始照片，请妥善保存"
     el("fusionOpen").onclick = () => task(editor)
+    el("copyOpen").onclick = () => task(() => editor(true))
+    el("bareOpen").onclick = () => task(async () => bareEditor(args.verifyBare))
     el("batchExport").onclick = () => task(batch)
     el("batchReview").addEventListener("plate-revised", (e) => {
       discardGroup((e as CustomEvent<number>).detail)
@@ -1297,6 +2363,25 @@ export const PlateStudio = (function () {
       invalidate()
     })
   }
-  return { init, invalidate, busy: () => active }
+  // 只读检查，不能调用会收段、覆盖行快照的 projectRows()。
+  function projectionConflict() {
+    if (active || review.busy()) return "请等待批次或项目操作完成。"
+    if (pendingSettings) return "项目恢复尚未完成，请重新打开原项目。"
+    const group = review.activeGroup()
+    if (group == null) return review.hasRows() ? "请先打开已完成识别的照片。" : null
+    if (deferred.has(group)) return "本组还有待恢复的融合方案。"
+    const plan = plans.get(group)
+    if (
+      plan &&
+      (plan.confirmed ||
+        plan.parts ||
+        plan.natural ||
+        plan.replacements.length ||
+        Object.values(plan.anchors).some((p) => p.length))
+    )
+      return "本组已有融合关系，不能直接沿用原控制点或替边。"
+    return null
+  }
+  return { init, invalidate, projectionConflict, busy: () => active }
 })()
 Object.assign(typeof window === "undefined" ? globalThis : window, { PlateStudio })

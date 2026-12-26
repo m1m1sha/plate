@@ -3,6 +3,9 @@ import type { RowState } from "./outline.ts"
 import type { Drawing } from "./geometry.ts"
 const hashes = new WeakMap<File, Promise<string | null>>(),
   known = new WeakMap<File, string>()
+export function knownDigest(file: File) {
+  return known.get(file)
+}
 export function digestPhoto(file: File) {
   let task = hashes.get(file)
   if (task) return task

@@ -612,6 +612,7 @@ pub fn identify_paper_format(detections: &[MarkerDetection]) -> PaperFormatRepor
 /// 单轮核心求解：不做鲁棒剔除；返回解与各角标的像素残差 rms（用于离群判定）。
 fn solve_core(
     detections: &[MarkerDetection],
+    scales: &BTreeMap<SheetRole, (f64, f64)>,
     paper_format: PaperFormat,
 ) -> Result<(MultiTargetSolution, BTreeMap<i32, f64>), ApiError> {
     let layout = identify_layout(detections)?;
@@ -633,6 +634,11 @@ fn solve_core(
         for &mid in &marker_ids {
             let local = marker_local_corners_for(paper_format, mid)
                 .ok_or_else(|| degenerate_error(format!("marker id out of range: {mid}")))?;
+            // 同时缩放角标中心与四个角，之后才由刚体位姿旋转。
+            let local = match scales.get(&sheet.role) {
+                Some(&(x, y)) => local.map(|(u, v)| (u * x, v * y)),
+                None => local,
+            };
             quads.push((local, corner_map[&mid]));
         }
         let mut shift = 0usize;
@@ -900,6 +906,53 @@ pub fn solve_multitarget_with_format(
     detections: &[MarkerDetection],
     paper_format: Option<PaperFormat>,
 ) -> Result<MultiTargetSolution, ApiError> {
+    solve_with_scales(detections, paper_format, &BTreeMap::new())
+}
+
+/// 已知版式时的逐纸校正。每张可见纸须恰好提供一次 (角色, 横向中心距 mm, 纵向中心距 mm)。
+/// 只校正打印图案；返回的纸姿态作用于已校正的局部毫米，不代表纸边位置。
+/// 不对返回值再次应用打印缩放，亦不能与名义角点的相机自标定解混用。
+pub fn solve_multitarget_measured(
+    detections: &[MarkerDetection],
+    format: PaperFormat,
+    spans: &[(SheetRole, f64, f64)],
+) -> Result<MultiTargetSolution, ApiError> {
+    let layout = identify_layout(detections)?;
+    let (w, h) = format.geometry().center_span_mm();
+    let mut scales = BTreeMap::new();
+    let invalid = |role: SheetRole| {
+        ApiError::new(
+            codes::D02_SPEC_CONFLICT,
+            Severity::Blocking,
+            "标靶实测中心距不完整或不一致",
+            "请逐张核对纸张编号、横纵中心距与毫米单位",
+            format!("invalid measured spans for {}", role.code()),
+        )
+    };
+    for &(role, x, y) in spans {
+        let (kx, ky) = (x / w, y / h);
+        if !(1.0..=1000.0).contains(&x)
+            || !(1.0..=1000.0).contains(&y)
+            || (ky / kx - 1.0).abs() > 0.1
+            || !layout.sheets.iter().any(|s| s.role == role)
+            || scales.insert(role, (kx, ky)).is_some()
+        {
+            return Err(invalid(role));
+        }
+    }
+    for sheet in &layout.sheets {
+        if !scales.contains_key(&sheet.role) {
+            return Err(invalid(sheet.role));
+        }
+    }
+    solve_with_scales(detections, Some(format), &scales)
+}
+
+fn solve_with_scales(
+    detections: &[MarkerDetection],
+    paper_format: Option<PaperFormat>,
+    scales: &BTreeMap<SheetRole, (f64, f64)>,
+) -> Result<MultiTargetSolution, ApiError> {
     const OUTLIER_FLOOR_PX: f64 = 1.5;
     const OUTLIER_MEDIAN_MULT: f64 = 6.0;
     let total_valid = collect_detections(detections).len();
@@ -915,7 +968,7 @@ pub fn solve_multitarget_with_format(
             .filter(|d| !excluded.contains(&d.id))
             .cloned()
             .collect();
-        let (mut sol, marker_rms) = match solve_core(&filtered, paper_format) {
+        let (mut sol, marker_rms) = match solve_core(&filtered, scales, paper_format) {
             Ok(v) => v,
             Err(e) => {
                 return match best {
@@ -1121,6 +1174,102 @@ mod tests {
     fn rigid(theta: f64, tx: f64, ty: f64) -> Rigid {
         let (s, c) = theta.sin_cos();
         Rigid { c, s, tx, ty }
+    }
+
+    #[test]
+    fn measured_xy_rotated_holdout() {
+        let h = sample_h();
+        let mut worst = 0.0f64;
+        let mut baseline = 0.0f64;
+        let mut noisy_max = 0.0f64;
+        let mut noisy_old = 0.0f64;
+        let mut count = 0;
+        for (fmt, w, height) in [(PaperFormat::A4, 150., 235.), (PaperFormat::A3, 197., 300.)] {
+            for angle in [0.0f64, 45., 90., 180., -32.] {
+                let sheets = [
+                    (SheetRole::TopLeft, rigid(0., 0., 0.)),
+                    (SheetRole::TopRight, rigid(angle.to_radians(), 1600., 360.)),
+                    (SheetRole::BottomLeft, rigid(-0.32, 50., 850.)),
+                    (SheetRole::BottomRight, rigid(1.12, 1750., 790.)),
+                ];
+                let factors = [(0.996, 1.006), (1.005, 0.997), (1., 1.), (1.002, 0.999)];
+                let mut det = scene_detections_with(&h, &sheets, fmt);
+                for d in &mut det {
+                    let i = d.id as usize / 4;
+                    let (kx, ky) = factors[i];
+                    let pose = sheets[i].1;
+                    let local = marker_local_corners_for(fmt, d.id).unwrap();
+                    d.corners_px =
+                        canonical_order(local.map(|(x, y)| proj(&h, pose.apply((x * kx, y * ky)))));
+                }
+                det.reverse();
+                let spans: Vec<_> = sheets
+                    .iter()
+                    .zip(factors)
+                    .rev()
+                    .map(|((role, _), (x, y))| (*role, x * w, y * height))
+                    .collect();
+                let sol = solve_multitarget_measured(&det, fmt, &spans).unwrap();
+                assert_eq!(sol.observations, 64);
+                assert!(sol.excluded_markers.is_empty());
+                let old = solve_multitarget_with_format(&det, Some(fmt)).unwrap();
+                let mut perturbed = det.clone();
+                for d in &mut perturbed {
+                    for (k, pt) in d.corners_px.iter_mut().enumerate() {
+                        let t = f64::from(d.id) * 4.0 + k as f64;
+                        pt.0 += 0.12 * (1.71 * t + angle).sin();
+                        pt.1 += 0.12 * (2.13 * t - angle).cos();
+                    }
+                }
+                let noisy = solve_multitarget_measured(&perturbed, fmt, &spans).unwrap();
+                let noisy_base = solve_multitarget_with_format(&perturbed, Some(fmt)).unwrap();
+                assert_eq!(noisy.observations, 64);
+                for x in [0., 510., 1030., 1500., 2000.] {
+                    for y in [0., 555., 1100.] {
+                        let px = proj(&h, (x, y));
+                        let err = |s: &MultiTargetSolution| {
+                            let (u, v) = s.px_to_plane(px).unwrap();
+                            (u - x).hypot(v - y)
+                        };
+                        worst = worst.max(err(&sol));
+                        baseline = baseline.max(err(&old));
+                        noisy_max = noisy_max.max(err(&noisy));
+                        noisy_old = noisy_old.max(err(&noisy_base));
+                        count += 1;
+                    }
+                }
+            }
+        }
+        println!("holdout={count} nominal_max_mm={baseline:.6} corrected_max_mm={worst:.9}");
+        println!("perturbed={count} nominal_max_mm={noisy_old:.6} corrected_max_mm={noisy_max:.6}");
+        assert!(noisy_max < noisy_old);
+        assert!(baseline > 0.5 && worst < 0.001);
+    }
+    #[test]
+    fn measured_xy_rejects_incomplete_or_conflicting_rows() {
+        let a = SheetRole::TopLeft;
+        let b = SheetRole::BottomRight;
+        let fmt = PaperFormat::A4;
+        let det = scene_detections_with(
+            &sample_h(),
+            &[(a, rigid(0., 0., 0.)), (b, rigid(0., 900., 700.))],
+            fmt,
+        );
+        let run = |spans: &[(SheetRole, f64, f64)]| solve_multitarget_measured(&det, fmt, spans);
+        let one = (a, 150., 235.);
+        let two = (b, 150., 235.);
+        assert!(run(&[one]).is_err());
+        assert!(run(&[one, one, two]).is_err());
+        assert!(run(&[one, two, (SheetRole::Center, 150., 235.)]).is_err());
+        for v in [0., f64::INFINITY, f64::NAN, 150.] {
+            assert!(run(&[one, (b, 150., v)]).is_err())
+        }
+        assert_eq!(
+            run(&[two, one]).unwrap().plane_to_image,
+            solve_multitarget_with_format(&det, Some(fmt))
+                .unwrap()
+                .plane_to_image
+        );
     }
 
     #[test]

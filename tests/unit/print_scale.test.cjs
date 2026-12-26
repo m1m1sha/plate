@@ -12,3 +12,7 @@ const H=[[2,3,12],[1,4,5],[.01,.02,1]],T=api.transform(H,.8);
 const apply=(mat,x,y)=>mat.map(([a,b,c])=>a*x+b*y+c);
 assert(apply(H,100,200).every((n,i)=>Math.abs(n-apply(T,80,160)[i])<1e-12));
 console.log("scale transforms and undo coordinates OK");
+const yOnly=api.calibrate(single("A4"),"measured:150:232.65");
+assert.match(api.describe(yOnly),/横向 ×1.00000，纵向 ×0.99000/);
+const many=api.calibrate({paper:{format:"A4"},multitarget:{sheets:[{},{}]}},"measured:149:232.65");
+assert.equal(many.factor,1);assert.equal(many.factorY,undefined);assert.match(api.describe(many),/未套用/);
