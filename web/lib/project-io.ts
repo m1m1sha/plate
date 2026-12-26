@@ -38,7 +38,7 @@ export const PlateProject = (function () {
     Array.isArray(v) && v.length === 2 && v.every((n) => num(n))
   const list = (v: unknown, max: number): v is unknown[] => Array.isArray(v) && v.length <= max
   const cols =
-    "index group primary excluded edited saved state settings sheetDraft sheetCopy isolatedCopy snapshot frame res sheets H cam dist imgW imgH fusion fusionPlan plan plans transform transforms registration controlPoints anchors pairs alignment manualTransform manualPairs replacements".split(
+    "index group primary excluded edited saved state settings sheetDraft sheetCopy coordVersion isolatedCopy snapshot frame res sheets H cam dist imgW imgH fusion fusionPlan plan plans transform transforms registration controlPoints anchors pairs alignment manualTransform manualPairs replacements".split(
       " ",
     )
   const forbidden = new Set(["__proto__", "prototype", "constructor", "toJSON"])
@@ -245,6 +245,21 @@ export const PlateProject = (function () {
         )
         roles.add(s.role)
       }
+    }
+    if (r.coordVersion != null) {
+      const v = r.coordVersion
+      check(
+        record(v) &&
+          Object.keys(v).length === 3 &&
+          v.version === 1 &&
+          v.kind === "sheet-measured" &&
+          typeof v.id === "string" &&
+          /^[0-9a-f]{16}$/.test(v.id) &&
+          r.sheetCopy != null &&
+          r.sheetDraft != null &&
+          r.snapshot != null,
+        "坐标版本记录无效",
+      )
     }
     if ("sheetCopy" in r) {
       const v = r.sheetCopy

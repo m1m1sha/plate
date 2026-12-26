@@ -55,3 +55,14 @@ test("校正副本只存重算输入，拒绝非法端点、半径及未知版�
 test("副本隔离独立于可删除的纸距；普通项目不自动隔离",async()=>{
  const rows=[sample(),{...sample(),index:1,group:4,isolatedCopy:true}];const doc=await unpack(await pack(rows));assert.equal(doc.rows[0].isolatedCopy,undefined);assert.equal(doc.rows[1].isolatedCopy,true);for(const v of [false,1,"true",{}])await assert.rejects(pack([{...sample(),isolatedCopy:v}]),/隔离/);
 });
+test("正式校正坐标版本随项目往返，拒绝无源或伪造版本",async()=>{
+ const sheetDraft={version:1,applied:false,format:"A4",sheets:["TL","BR"].map(role=>({role,xMm:150,yMm:235}))};
+ const line={a:[1,2],b:[90,3],radii:[1,2],mm:44},sheetCopy={version:1,width:100,height:80,lines:[line,{...line,b:[1,70]}]};
+ const coordVersion={version:1,kind:"sheet-measured",id:"0123456789abcdef"};
+ const row={...sample(),imgW:100,imgH:80,sheetDraft,sheetCopy,coordVersion};
+ assert.deepEqual((await unpack(await pack([row]))).rows[0].coordVersion,coordVersion);
+ for(const patch of [{version:2},{kind:"other"},{id:"BAD"},{id:"123"},{extra:1}])
+   await assert.rejects(pack([{...row,coordVersion:{...coordVersion,...patch}}]),/坐标版本/);
+ await assert.rejects(pack([{...row,coordVersion,sheetCopy:undefined}]),/坐标版本/);
+ await assert.rejects(pack([{...row,coordVersion,sheetDraft:undefined}]),/坐标版本/);
+});

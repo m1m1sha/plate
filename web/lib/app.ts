@@ -103,6 +103,15 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     width: number
     height: number
   }
+  type CoordVersion = import("./batch-review.ts").CoordVersion
+  type CoordState = {
+    H: number[][] | null
+    sheets: Pt[][]
+    viewCenter: Pt
+    hull: Pt[]
+    imageHull: Pt[] | null
+    coordVersion: CoordVersion | null
+  }
   type Snapshot = {
     segments: SegmentSet
     auto: Automatic
@@ -110,6 +119,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     theta: number
     active: Pt[]
     activeLayer: Group
+    coord?: CoordState | null
   }
   type Thickness =
     | { ok: true; value: number; level: string; text: string; heightErrMm: number; error?: string }
@@ -151,6 +161,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     imgH: number
     fileName: string
     H: number[][] | null
+    coordVersion: CoordVersion | null
     dist: Lens | null
     cam: Camera | null
     sheets: Pt[][]
@@ -555,6 +566,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     imgH: 0,
     fileName: "",
     H: null,
+    coordVersion: null,
     dist: null,
     cam: null,
     sheets: [],
@@ -965,6 +977,112 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       }
     }
   }
+  function sheetCoordVersion(input: import("./batch-review.ts").SheetCopy, baseH: number[][]): CoordVersion {
+    return {
+      version: 1,
+      kind: "sheet-measured",
+      id: window.PlateMosaic.coordId(baseH, {
+        width: wb.imgW,
+        height: wb.imgH,
+        draft: wb.sourceFile ? (review?.sheetDraft(wb.sourceFile) ?? null) : null,
+        input,
+      }),
+    }
+  }
+  function installCoord(
+    mapped: {
+      H: number[][] | null
+      auto: Pick<Automatic, "outer" | "inner">
+      segments: SegmentSet
+      sheets: Pt[][]
+      viewCenter: Pt
+      imageHull: Pt[] | null | undefined
+    },
+    version: CoordVersion,
+  ) {
+    Object.assign(wb, {
+      H: mapped.H,
+      sheets: mapped.sheets,
+      viewCenter: mapped.viewCenter,
+      imageHull: mapped.imageHull ?? null,
+      hull: convexHull(mapped.sheets.flat()),
+      auto: { ...wb.auto, ...mapped.auto, sizeMm: null },
+      segments: mapped.segments,
+      coordVersion: version,
+    })
+  }
+  async function reapplySheetCoord(row: import("./batch-review.ts").BatchRow): Promise<boolean> {
+    if (!row.coordVersion || !row.sheetCopy || !row.sheetDraft || !wb.res || !baseView || !wb.H) return false
+    try {
+      if (!window.wasm_bindgen.preview_sheet_xy) return false
+      const result = JSON.parse(
+        window.wasm_bindgen.preview_sheet_xy(
+          JSON.stringify({
+            format: row.sheetDraft.format,
+            sheets: row.sheetDraft.sheets,
+            markers: wb.res.markers,
+            checks: row.sheetCopy.lines.map((l) => [l.a, l.b]),
+            radii: row.sheetCopy.lines.map((l) => l.radii),
+          }),
+        ),
+      )
+      if (!result.ok || !result.planes?.[1]) return false
+      const version = sheetCoordVersion(row.sheetCopy, baseView.H)
+      if (version.id !== row.coordVersion.id) return false
+      const mapped = window.PlateMosaic.projectTransaction(
+        { ...wbSnapshot(), sheets: wb.sheets, viewCenter: wb.viewCenter },
+        wb.H,
+        result.planes[1],
+        { width: wb.imgW, height: wb.imgH },
+      ).after
+      installCoord(mapped, version)
+      wbRender()
+      return true
+    } catch {
+      return false
+    }
+  }
+  function updateCoordBar() {
+    const bar = el("wbCoordBar"),
+      label = el("wbCoordLabel")
+    bar.hidden = !wb.coordVersion || !wb.ready
+    if (wb.coordVersion)
+      label.textContent = `已应用正式校正 · 版本 ${wb.coordVersion.id} · 保存与导出使用校正坐标`
+  }
+  function rollbackCoord() {
+    if (!wb.coordVersion || !wb.H || !baseView) return
+    const forward = wbSnapshot()
+    let guard = 0
+    while (wb.coordVersion && wb.history.length && guard++ <= wb.history.length) wbUndo()
+    if (!wb.coordVersion) {
+      setFeedback(el("wbFeedback"), "已回滚到标称坐标，历史与保存已同步。", "info")
+      return
+    }
+    // 保存后重开不含安装前历史：按双向投影逆变换回标称坐标，不丢失后续编辑。
+    try {
+      const mapped = window.PlateMosaic.projectTransaction(
+        { ...forward, sheets: wb.sheets, viewCenter: wb.viewCenter },
+        wb.H,
+        baseView.H,
+        { width: wb.imgW, height: wb.imgH },
+      ).after
+      wbPush()
+      Object.assign(wb, {
+        H: mapped.H,
+        sheets: mapped.sheets,
+        viewCenter: mapped.viewCenter,
+        imageHull: mapped.imageHull ?? null,
+        hull: convexHull(mapped.sheets.flat()),
+        auto: { ...wb.auto, ...mapped.auto, sizeMm: null },
+        segments: mapped.segments,
+        coordVersion: null,
+      })
+      wbSync()
+      setFeedback(el("wbFeedback"), "已回滚到标称坐标，历史与保存已同步。", "info")
+    } catch (e) {
+      setFeedback(el("wbFeedback"), e instanceof Error ? e.message : "回滚失败", "error")
+    }
+  }
   let endSheetTrial: (() => void) | undefined
   function resetCopy() {
     if (endSheetTrial) wbRender()
@@ -977,6 +1095,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     exportBtn.hidden = true
     el("sheetCopy").hidden = true
     el("sheetCopy").querySelector("[data-sheet-trial]")?.remove()
+    el("sheetCopy").querySelector("[data-sheet-apply]")?.remove()
     el("sheetCopyStatus").textContent = ""
   }
   function prepareCopy(
@@ -1015,6 +1134,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
         el("sheetCopyProjectBtn").hidden = true
         el("sheetCopyProjectBtn").onclick = null
         el("sheetCopy").querySelector("[data-sheet-trial]")?.remove()
+        el("sheetCopy").querySelector("[data-sheet-apply]")?.remove()
         wbRender()
         rollback?.()
         rollback = undefined
@@ -1074,6 +1194,27 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
             : "已返回原画布。"
         }
         note.before(tryView)
+        const apply = document.createElement("button")
+        apply.type = "button"
+        apply.textContent = "正式应用校正"
+        apply.dataset.sheetApply = "true"
+        apply.onclick = () => {
+          if (!valid() || !wb.H || !baseView) return
+          try {
+            const version = sheetCoordVersion(input, baseView.H)
+            wbPush()
+            installCoord(mapped, version)
+            wbSync()
+            setFeedback(
+              el("wbFeedback"),
+              `已正式应用校正 · 版本 ${version.id}。保存、导出与项目均使用校正坐标；可点「回滚正式校正」恢复。`,
+              "info",
+            )
+          } catch (e) {
+            setFeedback(el("wbFeedback"), e instanceof Error ? e.message : "正式应用失败", "error")
+          }
+        }
+        note.before(apply)
         rollback = file ? review.updateCopy(file, input) : undefined
         copy.textContent = "丢弃副本"
         exportBtn.hidden = false
@@ -3306,7 +3447,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     }
   }
   function syncProjection() {
-    if (!baseView || !wb.H || !wb.res) return
+    if (!baseView || !wb.H || !wb.res || wb.coordVersion) return
     const { sx = 1, sy = 1 } = wb.auto.audit || {}
     if (wb.res.correction?.[0] === sx && wb.res.correction[1] === sy) return
     wb.res.correction = [sx, sy]
@@ -3654,7 +3795,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     wbRender()
     return true
   }
-  function wbSnapshot() {
+  function wbSnapshot(): Snapshot {
     return structuredClone({
       segments: wb.segments,
       auto: wb.auto,
@@ -3662,10 +3803,20 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       theta: wb.theta,
       active: wb.active,
       activeLayer: wb.activeLayer,
+      coord: {
+        H: wb.H,
+        sheets: wb.sheets,
+        viewCenter: wb.viewCenter,
+        hull: wb.hull,
+        imageHull: wb.imageHull ?? null,
+        coordVersion: wb.coordVersion,
+      },
     })
   }
   function wbRestore(s: Snapshot) {
-    Object.assign(wb, s)
+    const { coord, ...geometry } = s
+    Object.assign(wb, geometry)
+    if (coord) Object.assign(wb, structuredClone(coord))
     syncProjection()
     wbResetFocus()
     if (wb.active.length) wbSetTool(wb.activeLayer)
@@ -3682,6 +3833,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     }
     wbUpdateCounts()
     wbUpdateLayerButtons()
+    updateCoordBar()
     wbRender()
     if (review) {
       review.save()
@@ -4727,6 +4879,7 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
     }
     Object.assign(wb, {
       H: null,
+      coordVersion: null,
       nominalView: null,
       sourceFile: null,
       sourceCanvas: null,
@@ -4751,7 +4904,8 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       crop: null,
       theta: 0,
     })
-    for (const id of ["workbenchSection", "photoRow", "resultCard", "dimensionCheck"]) el(id).hidden = true
+    for (const id of ["workbenchSection", "photoRow", "resultCard", "dimensionCheck", "wbCoordBar"])
+      el(id).hidden = true
     document.body.classList.remove("has-workbench")
     el("photoThumb").removeAttribute("src")
     el("photoInput").value = ""
@@ -5463,7 +5617,9 @@ import { initScan, scanFrame, scanStats, templateModule } from "./scan.ts"
       wb.spaceDown = false
       stopCompare()
     })
+    el("wbCoordRollbackBtn").onclick = rollbackCoord
     window.PlateWorkbench = {
+      reapplySheetCoord,
       scanStats,
       templateStats,
       state: wb,

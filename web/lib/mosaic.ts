@@ -817,6 +817,16 @@ export const PlateMosaic = (function () {
       return hits >= support.length * 0.7 && longest <= Math.max(3, support.length * 0.12)
     })
   }
+  // 坐标版本指纹：标称投影、原片尺寸与逐纸核对输入共同决定，重开时用于确认同一套坐标。
+  function coordId(base: number[][], input: unknown): string {
+    let h = 0x811c9dc5
+    const text = JSON.stringify([base, input])
+    for (let i = 0; i < text.length; i++) {
+      h ^= text.charCodeAt(i)
+      h = Math.imul(h, 0x01000193) >>> 0
+    }
+    return h.toString(16).padStart(8, "0") + (text.length >>> 0).toString(16).padStart(8, "0")
+  }
   return Object.freeze({
     render,
     compareSheet,
@@ -826,6 +836,7 @@ export const PlateMosaic = (function () {
     renderTiles,
     checkInk,
     projectTransaction,
+    coordId,
   })
 })()
 Object.assign(typeof window === "undefined" ? globalThis : window, { PlateMosaic })

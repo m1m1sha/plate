@@ -39,7 +39,9 @@ interface Projection {
   imageHull?: Point[] | null
   res: Calibration | null
 }
+export type CoordVersion = { version: 1; kind: "sheet-measured"; id: string }
 interface BatchCanvas extends Snapshot, Projection {
+  coordVersion?: CoordVersion | null
   ready: boolean
   sourceFile: File | null
   sourceCanvas: HTMLCanvasElement | null
@@ -78,6 +80,7 @@ export interface BatchRow extends Partial<Projection> {
   isolatedCopy?: true
   sheetCopy?: SheetCopy
   sheetDraft?: SheetDraft
+  coordVersion?: CoordVersion | null
   index: number
   group: number
   file: File
@@ -98,7 +101,7 @@ export interface BatchRow extends Partial<Projection> {
   fp?: ReturnType<typeof PlateSampleGroups.fingerprint>
   fromProject?: boolean
 }
-type Saved = { settings: Settings; frame: string; snapshot: Snapshot }
+type Saved = { settings: Settings; frame: string; snapshot: Snapshot; coordVersion?: CoordVersion | null }
 type ButtonKind = "button" | "ghost" | "primary"
 type Tags = HTMLElementTagNameMap & {
   primary: HTMLButtonElement
@@ -238,6 +241,7 @@ export const createPlateReview = (function () {
       settings: data.settings,
       snapshot: { auto, segments, crop, theta, active, activeLayer, layers },
       frame: data.frame,
+      coordVersion: data.coordVersion ?? null,
       temporary: temporary.has(data),
     })
   }
@@ -331,6 +335,10 @@ export const createPlateReview = (function () {
         message("error", "标定或尺度已变化，未套用旧坐标")
         return false
       }
+      if ((data.coordVersion?.id ?? null) !== (wb.coordVersion?.id ?? null)) {
+        message("error", "坐标版本已变化，未套用旧坐标")
+        return false
+      }
       restoring = true
       try {
         Object.assign(wb, structuredClone(data.snapshot))
@@ -390,7 +398,12 @@ export const createPlateReview = (function () {
       const version = (versions.get(row) ?? 0) + 1
       versions.set(row, version)
       const token = generation,
-        record = { snapshot: row.snapshot, settings: row.settings, frame: row.frame }
+        record = {
+          snapshot: row.snapshot,
+          settings: row.settings,
+          frame: row.frame,
+          coordVersion: row.coordVersion ?? null,
+        }
       saves.set(row, "后台保存中")
       const valid = () => token === generation && rows.includes(row) && versions.get(row) === version
       const finish = (ok: boolean) => {
@@ -448,7 +461,12 @@ export const createPlateReview = (function () {
         canvas = wb.sourceCanvas,
         serial = revision,
         viewport = viewportKey()
-      const record = { settings: structuredClone(applied), frame: frame(), snapshot: geometry() }
+      const record = {
+        settings: structuredClone(applied),
+        frame: frame(),
+        snapshot: geometry(),
+        coordVersion: wb.coordVersion ?? null,
+      }
       const row = current?.file === file ? current : null
       saving = true
       saveBtn.disabled = true
@@ -1222,6 +1240,7 @@ export const createPlateReview = (function () {
       r.snapshot = geometry()
       r.res = structuredClone(wb.res)
       r.sheets = structuredClone(wb.sheets)
+      r.coordVersion = wb.coordVersion ?? null
       for (const key of ["H", "cam", "dist", "imgW", "imgH", "imagePlaneBounds", "imageHull"] as const)
         Object.assign(r, { [key]: structuredClone(wb[key]) })
       if (r.res?.ok && r.H) computed.set(r, { file: r.file, settings: JSON.stringify(r.settings) })
@@ -1363,6 +1382,15 @@ export const createPlateReview = (function () {
         }
         r.original ??= thumb(wb.sourceCanvas)
         markCanvas()
+        if (r.coordVersion) {
+          const bridge = (
+            window as unknown as {
+              PlateWorkbench?: { reapplySheetCoord?: (row: BatchRow) => Promise<boolean> }
+            }
+          ).PlateWorkbench
+          if (!(await bridge?.reapplySheetCoord?.(r)))
+            throw Error("坐标版本不匹配，已保留原编辑，未套用旧坐标")
+        }
         if (r.snapshot) {
           if (!restore(r)) throw Error("尺度或标定已变化，已保留原编辑，未套用旧坐标")
           message(
@@ -1552,6 +1580,7 @@ export const createPlateReview = (function () {
             group: 1,
             primary: true,
             excluded: false,
+            coordVersion: wb.coordVersion ?? null,
           }
           snapshot(single)
           if (copyFiles.has(single.file)) single.isolatedCopy = true
@@ -1565,6 +1594,7 @@ export const createPlateReview = (function () {
         row.sheetDraft = sheetDrafts.get(row.file)
         if (copyFiles.has(row.file)) row.isolatedCopy = true
         row.sheetCopy = copyInputs.get(row.file)
+        if (row.file === wb.sourceFile) row.coordVersion = wb.coordVersion ?? null
       }
       return rows
     }
@@ -1581,6 +1611,9 @@ export const createPlateReview = (function () {
         settings: r.settings,
         frame: r.frame,
         snapshot: r.snapshot,
+        coordVersion: r.coordVersion ?? null,
+        sheetDraft: r.sheetDraft ? structuredClone(r.sheetDraft) : undefined,
+        sheetCopy: r.sheetCopy ? structuredClone(r.sheetCopy) : undefined,
         edited: !!r.edited,
         fromProject: true,
         state: "pending",

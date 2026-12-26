@@ -120,3 +120,11 @@ test("校正坐标事务保留原状态并拒绝画幅极点",()=>{
  const tx=PlateMosaic.projectTransaction(state,H,T,{width:100,height:90});assert.deepEqual(tx.after.viewCenter,[3,3]);assert.deepEqual(tx.after.imageHull[2],[50,30]);assert.deepEqual(tx.after.auto.outer[0],[[1,1],[4,3]]);assert.deepEqual(tx.before.auto,state.auto);assert.notEqual(tx.before.auto,state.auto);
  assert.throws(()=>PlateMosaic.projectTransaction(state,H,[[1,0,0],[0,1,0],[.02,0,1]],{width:100,height:90}),/投影/);
 });
+test("坐标版本指纹由标称投影和核对输入唯一决定",()=>{
+ const H=[[1,0,0],[0,1,0],[0,0,1]],input={width:100,height:80,draft:{format:"A4"},lines:[{mm:44}]};
+ const id=PlateMosaic.coordId(H,input);
+ assert.match(id,/^[0-9a-f]{16}$/);
+ assert.equal(id,PlateMosaic.coordId(structuredClone(H),structuredClone(input)));
+ assert.notEqual(id,PlateMosaic.coordId([[1,0,2],[0,1,0],[0,0,1]],input));
+ assert.notEqual(id,PlateMosaic.coordId(H,{...input,lines:[{mm:44.1}]}));
+});

@@ -417,6 +417,18 @@ export function Workbench() {
                 </Button>
               </div>
             </details>
+            <div
+              id="wbCoordBar"
+              hidden
+              className="mb-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-sm"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span id="wbCoordLabel" role="status" />
+                <Button id="wbCoordRollbackBtn" type="button" size="sm" variant="outline">
+                  回滚正式校正
+                </Button>
+              </div>
+            </div>
             <div className="wb-head-actions">
               <Button id="wbAutoExtractBtn" type="button" size="sm">
                 <ScanLine data-icon="inline-start" />

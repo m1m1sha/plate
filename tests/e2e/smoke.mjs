@@ -2981,6 +2981,54 @@ async function sheetDraft(browser) {
         console.log(
           "copy archive: original and corrected DXF stable after two reopens",
         );
+        const apply = p.locator("[data-sheet-apply]");
+        assert(await apply.isVisible());
+        await apply.click();
+        assert(await p.locator("#wbCoordBar").isVisible());
+        const versionId = await p.evaluate(
+          () => PlateWorkbench.state.coordVersion?.id,
+        );
+        assert.match(versionId, /^[0-9a-f]{16}$/);
+        assert.match(await p.textContent("#wbCoordLabel"), new RegExp(versionId));
+        assert.deepEqual(await download(p, "#wbDxfBtn", ".dxf"), correctedDxf);
+        const appliedArchive = await download(p, "#projectSave", ".plate");
+        assert.deepEqual(
+          (await PlateProject.unpack(new Blob([appliedArchive]))).rows[0]
+            .coordVersion,
+          { version: 1, kind: "sheet-measured", id: versionId },
+        );
+        await p.waitForFunction(() => !PlateStudio.busy());
+        await reopen(appliedArchive);
+        assert(await p.locator("#wbCoordBar").isVisible());
+        assert.equal(
+          await p.evaluate(() => PlateWorkbench.state.coordVersion?.id),
+          versionId,
+        );
+        assert.deepEqual(await download(p, "#wbDxfBtn", ".dxf"), correctedDxf);
+        const numbersOf = (buf) =>
+          buf.toString().match(/-?\d+\.\d{4}/g).map(Number);
+        const closeDxf = (a, b) => {
+          const x = numbersOf(a),
+            y = numbersOf(b);
+          assert.equal(x.length, y.length);
+          assert(x.every((v, i) => Math.abs(v - y[i]) < 0.001));
+        };
+        await p.click("#wbCoordRollbackBtn");
+        assert(await p.locator("#wbCoordBar").isHidden());
+        assert.equal(
+          await p.evaluate(() => PlateWorkbench.state.coordVersion),
+          null,
+        );
+        closeDxf(await download(p, "#wbDxfBtn", ".dxf"), original);
+        await p.keyboard.press("Control+z");
+        assert.equal(
+          await p.evaluate(() => PlateWorkbench.state.coordVersion?.id),
+          versionId,
+        );
+        assert.deepEqual(await download(p, "#wbDxfBtn", ".dxf"), correctedDxf);
+        await p.click("#wbCoordRollbackBtn");
+        assert.deepEqual(await download(p, "#wbDxfBtn", ".dxf"), original);
+        console.log("coord version: formal apply, reopen parity and rollback OK");
         await inputs.first().fill("149");
         assert(await copy.isHidden());
         assert.deepEqual(await download(p, "#wbDxfBtn", ".dxf"), original);

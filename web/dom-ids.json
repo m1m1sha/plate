@@ -151,5 +151,8 @@
   "wbLoupeZoomBtn",
   "wbRedetectBtn",
   "dimensionCheck",
-  "outlineMount"
+  "outlineMount",
+  "wbCoordBar",
+  "wbCoordLabel",
+  "wbCoordRollbackBtn"
 ]
